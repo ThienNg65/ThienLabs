@@ -8,7 +8,7 @@ status: active
 version: "1.0"
 access_classification: internal
 created_at: "2026-11-23"
-updated_at: "2026-11-23"
+updated_at: "2026-12-21"
 ---
 
 # Organization Project Registry
@@ -17,7 +17,7 @@ Canonical index of authorized project units. Agents must verify project membersh
 
 | `project_id` | Name | Status | Context Path | Authorized External Repositories |
 |---|---|---|---|---|
-| `ferry` | Ferry | `active-pilot` | [project-context.md](../projects/ferry/project-context.md) | `C:\toys\ferry-dev\ferry` (`private-engineering`), `C:\toys\ferry-dev\ferry-release` (`public-release`), `C:\toys\ferry-dev\ferry-website` (`public-marketing`) |
+| `ferry` | Ferry | `active-pilot` | [project-context.md](../projects/ferry/project-context.md) | `C:\projects\ferry` (`private-engineering`), `C:\projects\ferry-release` (`public-release`), `C:\projects\ferry-website` (`public-marketing`) |
 
 ## Rules
 

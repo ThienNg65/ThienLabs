@@ -13,7 +13,7 @@ sources:
   - src/dispatch.ts
 supersedes: null
 created_at: "2026-11-24"
-updated_at: "2026-11-24"
+updated_at: "2026-12-21"
 ---
 
 # ThienLabs Workflow & CLI Feature Map
@@ -76,4 +76,39 @@ stateDiagram-v2
     rejected --> [*]
     blocked --> [*]
     escalated --> [*]
+```
+
+## Autonomous Scrum Statechart (The Ferry Project)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Backlog : "Customer or Audit opens issue"
+    Backlog --> SprintReady : "PO grooms + Watchdog DoR pass"
+    SprintReady --> Planning : "Watchdog dispatches Planner"
+    Planning --> PlanReview : "Planner writes Technical Plan"
+    PlanReview --> ReadyToImplement : "Reviewer approves plan (plan_hash pinned)"
+    PlanReview --> Planning : "Reviewer requests changes (plan_retries < 2)"
+    PlanReview --> Blocked : "plan_retries >= 2"
+
+    ReadyToImplement --> InProgress : "Watchdog WIP < 2 + worktree created"
+    InProgress --> CodeReview : "Implementer opens/updates PR + CI green"
+    CodeReview --> ReadyToTest : "Reviewer approves PR (head_sha pinned)"
+    CodeReview --> InProgress : "Reviewer requests changes (review_retries < 2)"
+    CodeReview --> Blocked : "review_retries >= 2"
+
+    ReadyToTest --> ReadyToMerge : "QA PASS on exact head_sha + CI green"
+    ReadyToTest --> InProgress : "QA FAIL with repro (qa_retries < 2)"
+    ReadyToTest --> Blocked : "qa_retries >= 2 or testability blocker"
+
+    ReadyToMerge --> Done : "Watchdog DoD pass + squash merge + cleanup"
+    ReadyToMerge --> InProgress : "Merge conflict or new commit invalidates SHA"
+
+    Planning --> Blocked : "Ambiguous AC or architecture conflict"
+    InProgress --> Blocked : "Unresolvable impl blocker"
+
+    Blocked --> Planning : "Team Sync resolved (replan)"
+    Blocked --> InProgress : "Team Sync resolved (impl fix)"
+    Blocked --> ReadyToTest : "Team Sync resolved (QA unblocked)"
+    Blocked --> Backlog : "Team Sync exhausted (2 exchanges) -> Defer to next sprint"
+    Done --> [*]
 ```

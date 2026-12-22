@@ -71,6 +71,140 @@ export type WorkflowPhase = (typeof WORKFLOW_PHASES)[number];
 export const FAILURE_CLASSES = ['provider', 'tool', 'permission', 'context', 'ambiguity'] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
 
+export const SCRUM_ROLES = [
+  'po',
+  'watchdog',
+  'dev-planner',
+  'dev-implementer',
+  'dev-reviewer',
+  'qa-engineer',
+] as const;
+export type ScrumRole = (typeof SCRUM_ROLES)[number];
+
+export function isScrumRole(value: unknown): value is ScrumRole {
+  return typeof value === 'string' && SCRUM_ROLES.includes(value as ScrumRole);
+}
+
+export const PROJECT_STATUSES = [
+  'Backlog',
+  'Sprint Ready',
+  'Planning',
+  'Plan Review',
+  'Ready to Implement',
+  'In Progress',
+  'Code Review',
+  'Ready to Test',
+  'Ready to Merge',
+  'Done',
+  'Blocked',
+] as const;
+export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
+
+export function isProjectStatus(value: unknown): value is ProjectStatus {
+  return typeof value === 'string' && PROJECT_STATUSES.includes(value as ProjectStatus);
+}
+
+export const WIP_COUNTED_STATUSES: readonly ProjectStatus[] = [
+  'In Progress',
+  'Code Review',
+  'Ready to Test',
+];
+
+export const SPRINT_ID_REGEX = /^\d{2}\.\d{2}\.[A-E]$/;
+export const PLAN_HASH_REGEX = /^sha256:[0-9a-f]{16}$/;
+export const SHA40_REGEX = /^[0-9a-f]{40}$/;
+
+export const ROLE_LEASE_TTL_MINUTES: Record<ScrumRole, number> = {
+  po: 15,
+  watchdog: 15,
+  'dev-planner': 20,
+  'dev-reviewer': 20,
+  'dev-implementer': 45,
+  'qa-engineer': 35,
+};
+
+export const ROLE_ALLOWED_PHASES: Record<ScrumRole, readonly string[]> = {
+  po: ['grooming', 'team_sync'],
+  watchdog: ['orchestration', 'merge', 'sprint_lifecycle'],
+  'dev-planner': ['planning', 'team_sync'],
+  'dev-implementer': ['implementation', 'team_sync'],
+  'dev-reviewer': ['plan_review', 'code_review', 'team_sync'],
+  'qa-engineer': ['qa_verification', 'team_sync'],
+};
+
+export const ROLE_ALLOWED_RESULTS: Record<ScrumRole, readonly string[]> = {
+  po: ['po_groomed', 'sync_response', 'sync_resolved'],
+  watchdog: ['dispatched', 'timeout_recovered', 'merged', 'deferred', 'escalated_customer'],
+  'dev-planner': ['plan_submitted', 'blocked', 'sync_response', 'sync_resolved'],
+  'dev-implementer': ['pr_ready', 'blocked', 'sync_response', 'sync_resolved'],
+  'dev-reviewer': [
+    'plan_approved',
+    'plan_changes_requested',
+    'code_approved',
+    'code_changes_requested',
+    'blocked',
+    'sync_response',
+    'sync_resolved',
+  ],
+  'qa-engineer': ['qa_passed', 'qa_failed', 'blocked', 'sync_response', 'sync_resolved'],
+};
+
+export interface IssueCheckpoint {
+  schema_version: 1;
+  event_id: string;
+  issue_number: number;
+  sprint: string;
+  role: ScrumRole;
+  phase: string;
+  result: string;
+  pr_number: number | null;
+  head_sha: string | null;
+  plan_hash: string | null;
+  retry_count: number;
+  sync_target_role: ScrumRole | null;
+  resume_status: ProjectStatus | null;
+  evidence: string[];
+  next_action: string;
+}
+
+export interface IssueLedgerSections {
+  story: string | null;
+  ac: string | null;
+  plan: string | null;
+  qa: string | null;
+  plan_hash: string | null;
+}
+
+export interface IssueLease {
+  issue_number: number;
+  role: ScrumRole;
+  run_id: string;
+  pid: number;
+  conversation_id?: string;
+  acquired_at: string;
+  lease_expires_at: string;
+  head_sha: string | null;
+}
+
+export interface QaTestRow {
+  tc_id: string;
+  category: string;
+  scenario: string;
+  preconditions: string;
+  steps: string;
+  expected_result: string;
+  status: 'PASS' | 'FAIL' | 'PENDING';
+}
+
+export interface QaTestTableSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  pending: number;
+  categories: string[];
+  rows: QaTestRow[];
+}
+
 export interface ValidationIssue {
   code: string;
   file: string;
@@ -570,5 +704,131 @@ export function assertExecutionResult(raw: unknown): ExecutionResult {
     evidence,
     handoff,
     approval_request: approvalRequest,
+  };
+}
+
+const EVIDENCE_REQUIRED_RESULTS = new Set<string>([
+  'po_groomed',
+  'plan_submitted',
+  'plan_approved',
+  'pr_ready',
+  'code_approved',
+  'qa_passed',
+  'merged',
+  'sync_resolved',
+]);
+
+export function assertRoleResultPair(
+  role: ScrumRole,
+  phase: string,
+  result: string,
+  filePath = '<checkpoint>',
+): void {
+  const allowedPhases = ROLE_ALLOWED_PHASES[role];
+  if (!allowedPhases.includes(phase)) {
+    throw new Error(`${filePath}: invalid phase '${phase}' for role '${role}'`);
+  }
+  const allowedResults = ROLE_ALLOWED_RESULTS[role];
+  if (!allowedResults.includes(result)) {
+    throw new Error(`${filePath}: invalid result '${result}' for role '${role}'`);
+  }
+}
+
+export function assertIssueCheckpoint(raw: unknown, filePath = '<checkpoint>'): IssueCheckpoint {
+  if (!isPlainObject(raw)) {
+    throw new Error(`${filePath}: checkpoint must be a mapping`);
+  }
+  if (raw.schema_version !== 1) {
+    throw new Error(`${filePath}: schema_version must be 1`);
+  }
+  const eventId = requireString(raw, 'event_id', filePath);
+  if (typeof raw.issue_number !== 'number' || !Number.isInteger(raw.issue_number) || raw.issue_number <= 0) {
+    throw new Error(`${filePath}: issue_number must be a positive integer`);
+  }
+  const sprint = requireString(raw, 'sprint', filePath);
+  if (!SPRINT_ID_REGEX.test(sprint)) {
+    throw new Error(`${filePath}: invalid sprint '${sprint}' (expected YY.MM.[A-E])`);
+  }
+  const role = requireEnum(raw.role, SCRUM_ROLES, 'role', filePath);
+  const phase = requireString(raw, 'phase', filePath);
+  const result = requireString(raw, 'result', filePath);
+  assertRoleResultPair(role, phase, result, filePath);
+
+  let prNumber: number | null = null;
+  if (raw.pr_number !== null && raw.pr_number !== undefined) {
+    if (typeof raw.pr_number !== 'number' || !Number.isInteger(raw.pr_number) || raw.pr_number <= 0) {
+      throw new Error(`${filePath}: pr_number must be a positive integer or null`);
+    }
+    prNumber = raw.pr_number;
+  }
+
+  let headSha: string | null = null;
+  if (raw.head_sha !== null && raw.head_sha !== undefined) {
+    if (typeof raw.head_sha !== 'string' || !SHA40_REGEX.test(raw.head_sha)) {
+      throw new Error(`${filePath}: head_sha must be a 40-char lowercase hex SHA or null`);
+    }
+    headSha = raw.head_sha;
+  }
+
+  let planHash: string | null = null;
+  if (raw.plan_hash !== null && raw.plan_hash !== undefined) {
+    if (typeof raw.plan_hash !== 'string' || !PLAN_HASH_REGEX.test(raw.plan_hash)) {
+      throw new Error(`${filePath}: plan_hash must match sha256:<16hex> or null`);
+    }
+    planHash = raw.plan_hash;
+  }
+
+  if (typeof raw.retry_count !== 'number' || !Number.isInteger(raw.retry_count) || raw.retry_count < 0) {
+    throw new Error(`${filePath}: retry_count must be a non-negative integer`);
+  }
+
+  let syncTargetRole: ScrumRole | null = null;
+  if (raw.sync_target_role !== null && raw.sync_target_role !== undefined) {
+    syncTargetRole = requireEnum(raw.sync_target_role, SCRUM_ROLES, 'sync_target_role', filePath);
+  }
+
+  let resumeStatus: ProjectStatus | null = null;
+  if (raw.resume_status !== null && raw.resume_status !== undefined) {
+    resumeStatus = requireEnum(raw.resume_status, PROJECT_STATUSES, 'resume_status', filePath);
+  }
+
+  const evidence = requireStringArray(raw.evidence, 'evidence', filePath);
+  if (evidence.some((e) => !e.trim())) {
+    throw new Error(`${filePath}: evidence entries must be non-empty strings`);
+  }
+  const nextAction = requireString(raw, 'next_action', filePath);
+
+  if (EVIDENCE_REQUIRED_RESULTS.has(result) && evidence.length === 0) {
+    throw new Error(`${filePath}: result '${result}' requires at least one evidence entry`);
+  }
+  if (result === 'plan_approved' && !planHash) {
+    throw new Error(`${filePath}: result 'plan_approved' requires non-null plan_hash`);
+  }
+  if ((result === 'code_approved' || result === 'qa_passed') && !headSha) {
+    throw new Error(`${filePath}: result '${result}' requires non-null head_sha`);
+  }
+  if (result === 'blocked' && !syncTargetRole) {
+    throw new Error(`${filePath}: result 'blocked' requires non-null sync_target_role`);
+  }
+  if (result === 'sync_resolved' && !resumeStatus) {
+    throw new Error(`${filePath}: result 'sync_resolved' requires non-null resume_status`);
+  }
+
+  return {
+    schema_version: 1,
+    event_id: eventId,
+    issue_number: raw.issue_number,
+    sprint,
+    role,
+    phase,
+    result,
+    pr_number: prNumber,
+    head_sha: headSha,
+    plan_hash: planHash,
+    retry_count: raw.retry_count,
+    sync_target_role: syncTargetRole,
+    resume_status: resumeStatus,
+    evidence,
+    next_action: nextAction,
   };
 }

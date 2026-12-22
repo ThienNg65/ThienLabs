@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  type IssueCheckpoint,
   type ValidationIssue,
   assertAgentContract,
   assertApprovalRequest,
@@ -11,7 +12,7 @@ import {
   classificationRank,
   isClassificationTier,
 } from './contracts.js';
-import { extractRelativeLinks, parseMarkdownFile, parseProjectRegistry } from './parser.js';
+import { extractRelativeLinks, parseIssueSections, parseMarkdownFile, parseProjectRegistry, parseQaTestTable } from './parser.js';
 
 export interface ValidationResult {
   checkedFiles: number;
@@ -27,7 +28,9 @@ const SRC_LAYERS: Record<string, number> = {
   'ledger.ts': 1,
   'context.ts': 2,
   'validate.ts': 2,
+  'github.ts': 2,
   'dispatch.ts': 3,
+  'watchdog.ts': 3,
   'cli.ts': 4,
 };
 
@@ -78,8 +81,7 @@ function checkPublicIsolation(
   const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const isPrivatePathRef = (text: string): boolean => {
     const norm = text.replace(/\\/g, '/').toLowerCase();
-    const candidates = ['c:/toys/ferry-dev/ferry', ...privateRepoPaths];
-    return candidates.some((repoPath) =>
+    return privateRepoPaths.some((repoPath) =>
       new RegExp(`(?:^|[\\s\`'"(])${escapeRegex(repoPath)}(?:/|$|[\\s\`'")])`).test(norm),
     );
   };
@@ -259,7 +261,7 @@ export function validateRepo(rootDir: string): ValidationResult {
   for (const { filePath, rel, fm, body } of parsedDocs) {
     const isTemplate = isTemplateFile(rootDir, filePath);
     const requiresFrontmatter =
-      !isTemplate && (rel.startsWith('organization/') || rel.startsWith('projects/'));
+      !isTemplate && (rel.startsWith('organization/') || rel.startsWith('projects/') || rel.startsWith('agents/'));
 
     if (requiresFrontmatter && !fm) {
       issues.push({
@@ -386,4 +388,206 @@ export function validateRepo(rootDir: string): ValidationResult {
     issues,
     errors: issues.map(formatIssue),
   };
+}
+
+export interface IssueDoRInput {
+  issueNumber: number;
+  body: string;
+  labels: string[];
+  hasActiveIteration: boolean;
+}
+
+export function validateIssueDoR(input: IssueDoRInput): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  const file = `issue#${input.issueNumber}`;
+  const sections = parseIssueSections(input.body);
+
+  const story = sections.story ?? '';
+  const hasUserValue = /\*\*User Value:\*\*\s*\S+/i.test(story);
+  const hasOutOfScope = /\*\*Out of Scope:\*\*\s*\S+/i.test(story);
+  if (!sections.story || !hasUserValue || !hasOutOfScope) {
+    issues.push({
+      code: 'DOR-1',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'story section missing or lacks User Value / Out of Scope',
+      fixHint: 'Populate thienlabs-section:story with non-empty User Value and Out of Scope.',
+    });
+  }
+
+  const ac = sections.ac ?? '';
+  const acLines = ac.match(/\*\*AC-\d+:\*\*/g) ?? [];
+  const hasPlaceholders = /\b(TBD|TODO)\b/i.test(ac);
+  if (acLines.length === 0 || hasPlaceholders) {
+    issues.push({
+      code: 'DOR-2',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'ac section must contain at least one AC-N entry without TBD/TODO',
+      fixHint: 'Add numbered testable AC-1..AC-N entries and remove placeholders.',
+    });
+  }
+
+  if (!/\*\*Target Repo:\*\*\s*`?ThienNg65\/(?:ferry|ferry-release|ferry-website)`?/i.test(story)) {
+    issues.push({
+      code: 'DOR-3',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'story section missing explicit Target Repo declaration',
+      fixHint: 'Declare Target Repo: ThienNg65/ferry in thienlabs-section:story.',
+    });
+  }
+
+  if (input.labels.includes('needs-customer')) {
+    issues.push({
+      code: 'DOR-4',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'issue has open needs-customer label',
+      fixHint: 'Resolve external customer dependency and remove needs-customer before grooming.',
+    });
+  }
+
+  if (!input.hasActiveIteration) {
+    issues.push({
+      code: 'DOR-5',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'issue is not assigned to active Sprint Iteration on The Ferry Project',
+      fixHint: 'Assign the issue to the active Sprint Iteration field.',
+    });
+  }
+
+  return issues;
+}
+
+export interface IssueDoDInput {
+  issueNumber: number;
+  body: string;
+  labels: string[];
+  pr: {
+    state: string;
+    isDraft: boolean;
+    baseRefName: string;
+    mergeable: string;
+    headRefOid: string;
+    body: string;
+  } | null;
+  latestPlanApproved: IssueCheckpoint | null;
+  latestCodeApproved: IssueCheckpoint | null;
+  latestQaPassed: IssueCheckpoint | null;
+  requiredChecks: Array<{ name: string; conclusion: string }>;
+  commitMessages: string[];
+}
+
+export function validateIssueDoD(input: IssueDoDInput): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  const file = `issue#${input.issueNumber}`;
+  const sections = parseIssueSections(input.body);
+  const closesRegex = new RegExp(`Closes\\s+#${input.issueNumber}\\b`, 'i');
+
+  if (
+    !input.pr ||
+    input.pr.state.toUpperCase() !== 'OPEN' ||
+    input.pr.isDraft ||
+    input.pr.baseRefName !== 'main' ||
+    input.pr.mergeable.toUpperCase() !== 'MERGEABLE' ||
+    !closesRegex.test(input.pr.body)
+  ) {
+    issues.push({
+      code: 'DOD-1',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'linked PR must be OPEN, non-draft, targeting main, MERGEABLE, and include Closes #<N>',
+      fixHint: 'Ensure an open non-draft PR targets main with Closes #<N> and no merge conflicts.',
+    });
+  }
+
+  if (
+    !sections.plan_hash ||
+    !input.latestPlanApproved ||
+    input.latestPlanApproved.result !== 'plan_approved' ||
+    input.latestPlanApproved.plan_hash !== sections.plan_hash
+  ) {
+    issues.push({
+      code: 'DOD-2',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'plan_approved checkpoint plan_hash missing or stale relative to Technical Plan',
+      fixHint: 'Run Plan Review to approve the current Technical Plan hash.',
+    });
+  }
+
+  const headSha = input.pr?.headRefOid ?? '';
+  if (
+    !headSha ||
+    !input.latestCodeApproved ||
+    input.latestCodeApproved.result !== 'code_approved' ||
+    input.latestCodeApproved.head_sha !== headSha
+  ) {
+    issues.push({
+      code: 'DOD-3',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'code_approved checkpoint head_sha missing or does not match PR headRefOid',
+      fixHint: 'Run Code Review on the exact current PR HEAD SHA.',
+    });
+  }
+
+  const qaSummary = sections.qa !== null ? parseQaTestTable(sections.qa) : null;
+  if (
+    !headSha ||
+    !input.latestQaPassed ||
+    input.latestQaPassed.result !== 'qa_passed' ||
+    input.latestQaPassed.head_sha !== headSha ||
+    !qaSummary ||
+    qaSummary.total === 0 ||
+    qaSummary.failed > 0 ||
+    qaSummary.pending > 0
+  ) {
+    issues.push({
+      code: 'DOD-4',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'qa_passed checkpoint head_sha mismatch or QA Test Cases table has FAIL/PENDING/zero rows',
+      fixHint: 'Execute QA on current head_sha and ensure all QA Test Cases rows are PASS.',
+    });
+  }
+
+  const failedChecks = input.requiredChecks.filter((c) => c.conclusion.toUpperCase() !== 'SUCCESS');
+  if (input.requiredChecks.length === 0 || failedChecks.length > 0) {
+    issues.push({
+      code: 'DOD-5',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: `required CI checks not all SUCCESS (${failedChecks.map((c) => c.name).join(', ') || 'none'})`,
+      fixHint: 'Wait for or fix all required GitHub Actions checks to reach SUCCESS.',
+    });
+  }
+
+  const aiTrailerRegex = /(^|\n)\s*(Co-Authored-By:|Generated with\b)/i;
+  if (input.commitMessages.some((msg) => aiTrailerRegex.test(msg))) {
+    issues.push({
+      code: 'DOD-6',
+      file,
+      rule: 'agents/shared/03-ferry-engineering-rules.md',
+      message: 'PR commit messages contain forbidden AI attribution trailers',
+      fixHint: 'Reword commits to remove Co-Authored-By or Generated with trailers.',
+    });
+  }
+
+  const acText = sections.ac ?? '';
+  const uncheckedAc = /-\s+\[\s\]\s+\*\*AC-\d+:/i.test(acText);
+  const blockedLabels = input.labels.filter((l) => l === 'team-sync' || l === 'needs-customer');
+  if (uncheckedAc || blockedLabels.length > 0) {
+    issues.push({
+      code: 'DOD-7',
+      file,
+      rule: 'agents/shared/02-issue-ledger-protocol.md',
+      message: 'unchecked AC items or open team-sync/needs-customer labels remain',
+      fixHint: 'Verify all AC checkboxes and remove team-sync/needs-customer labels.',
+    });
+  }
+
+  return issues;
 }

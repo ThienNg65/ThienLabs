@@ -17,15 +17,15 @@ permissions:
     - organization/governance/
     - organization/templates/
     - projects/ferry/
-    - C:/toys/ferry-dev/ferry-website/PRODUCT.md
-    - C:/toys/ferry-dev/ferry/README.md
+    - C:/projects/ferry-website/PRODUCT.md
+    - C:/projects/ferry/README.md
   write:
     - projects/ferry/product/
   execute: []
   external_action: none
 provider_policy: structured-specifications
 created_at: "2026-11-23"
-updated_at: "2026-11-23"
+updated_at: "2026-12-21"
 ---
 
 # Ferry Product Lead

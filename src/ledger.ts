@@ -1,6 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentContract, ExecutionResult, FailureClass, TaskBrief } from './contracts.js';
+import type {
+  AgentContract,
+  ExecutionResult,
+  FailureClass,
+  IssueLease,
+  ProjectStatus,
+  TaskBrief,
+} from './contracts.js';
+import { WIP_COUNTED_STATUSES } from './contracts.js';
 
 export type LedgerStatus =
   | 'dispatched'
@@ -372,4 +380,249 @@ ${deliverableBullets}
 
   fs.writeFileSync(outPath, content, 'utf8');
   return outPath;
+}
+
+export const SCRUM_TRANSITIONS: Record<ProjectStatus, readonly ProjectStatus[]> = {
+  Backlog: ['Sprint Ready', 'Blocked'],
+  'Sprint Ready': ['Planning', 'Blocked', 'Backlog'],
+  Planning: ['Plan Review', 'Blocked', 'Backlog'],
+  'Plan Review': ['Ready to Implement', 'Planning', 'Blocked', 'Backlog'],
+  'Ready to Implement': ['In Progress', 'Blocked', 'Backlog'],
+  'In Progress': ['Code Review', 'Blocked', 'Backlog'],
+  'Code Review': ['Ready to Test', 'In Progress', 'Blocked', 'Backlog'],
+  'Ready to Test': ['Ready to Merge', 'In Progress', 'Code Review', 'Blocked', 'Backlog'],
+  'Ready to Merge': ['Done', 'In Progress', 'Code Review', 'Blocked', 'Backlog'],
+  Done: [],
+  Blocked: ['Planning', 'In Progress', 'Ready to Test', 'Backlog'],
+};
+
+export function assertValidScrumTransition(
+  fromStatus: ProjectStatus,
+  toStatus: ProjectStatus,
+  issueNumber: number,
+): void {
+  const allowed = SCRUM_TRANSITIONS[fromStatus];
+  if (!allowed.includes(toStatus)) {
+    throw new Error(
+      `Invalid Scrum transition for issue #${issueNumber}: '${fromStatus}' -> '${toStatus}' (allowed: ${allowed.join(', ') || 'none'})`,
+    );
+  }
+}
+
+export function countActiveWip(statuses: readonly ProjectStatus[]): number {
+  return statuses.filter((s) => WIP_COUNTED_STATUSES.includes(s)).length;
+}
+
+export function canStartImplementation(statuses: readonly ProjectStatus[], limit = 2): boolean {
+  return countActiveWip(statuses) < limit;
+}
+
+export function getIssueLeasePath(rootDir: string, issueNumber: number): string {
+  return path.join(rootDir, 'runtime', 'locks', `issue-${issueNumber}.lock.json`);
+}
+
+export function acquireIssueLease(rootDir: string, lease: IssueLease): boolean {
+  const lockPath = getIssueLeasePath(rootDir, lease.issue_number);
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  try {
+    const fd = fs.openSync(lockPath, 'wx');
+    try {
+      fs.writeFileSync(fd, JSON.stringify(lease, null, 2), 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      return false;
+    }
+    throw err;
+  }
+}
+
+export function readIssueLease(rootDir: string, issueNumber: number): IssueLease | null {
+  const lockPath = getIssueLeasePath(rootDir, issueNumber);
+  if (!fs.existsSync(lockPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(lockPath, 'utf8')) as IssueLease;
+  } catch {
+    return null;
+  }
+}
+
+export function releaseIssueLease(rootDir: string, issueNumber: number, runId: string): boolean {
+  const lockPath = getIssueLeasePath(rootDir, issueNumber);
+  const existing = readIssueLease(rootDir, issueNumber);
+  if (!existing || existing.run_id !== runId) {
+    return false;
+  }
+  try {
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+export function reapExpiredLeases(
+  rootDir: string,
+  nowMs: number = Date.now(),
+  isPidAlive?: (pid: number) => boolean,
+): IssueLease[] {
+  const locksDir = path.join(rootDir, 'runtime', 'locks');
+  if (!fs.existsSync(locksDir)) return [];
+  const reaped: IssueLease[] = [];
+
+  for (const entry of fs.readdirSync(locksDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^issue-\d+\.lock\.json$/.test(entry.name)) continue;
+    const lockPath = path.join(locksDir, entry.name);
+    let lease: IssueLease;
+    try {
+      lease = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as IssueLease;
+    } catch {
+      continue;
+    }
+    const expiresMs = Date.parse(lease.lease_expires_at);
+    const expired = Number.isFinite(expiresMs) && nowMs > expiresMs;
+    const deadPid = isPidAlive !== undefined && !isPidAlive(lease.pid);
+    if (expired || deadPid) {
+      try {
+        fs.unlinkSync(lockPath);
+        reaped.push(lease);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+    }
+  }
+
+  return reaped;
+}
+
+interface QaDockerMutexRecord {
+  run_id: string;
+  pid: number;
+  acquired_at: string;
+  expires_at: string;
+}
+
+function getQaDockerMutexPath(rootDir: string): string {
+  return path.join(rootDir, 'runtime', 'locks', 'qa-docker.lock.json');
+}
+
+export function acquireQaDockerMutex(
+  rootDir: string,
+  runId: string,
+  pid: number,
+  ttlMinutes = 25,
+  nowMs: number = Date.now(),
+): boolean {
+  const mutexPath = getQaDockerMutexPath(rootDir);
+  fs.mkdirSync(path.dirname(mutexPath), { recursive: true });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(mutexPath, 'wx');
+      const record: QaDockerMutexRecord = {
+        run_id: runId,
+        pid,
+        acquired_at: new Date(nowMs).toISOString(),
+        expires_at: new Date(nowMs + ttlMinutes * 60_000).toISOString(),
+      };
+      try {
+        fs.writeFileSync(fd, JSON.stringify(record, null, 2), 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      try {
+        const existing = JSON.parse(fs.readFileSync(mutexPath, 'utf8')) as QaDockerMutexRecord;
+        const expiresMs = Date.parse(existing.expires_at);
+        if (Number.isFinite(expiresMs) && nowMs > expiresMs) {
+          fs.unlinkSync(mutexPath);
+          continue;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+export function releaseQaDockerMutex(rootDir: string, runId: string): boolean {
+  const mutexPath = getQaDockerMutexPath(rootDir);
+  if (!fs.existsSync(mutexPath)) return false;
+  try {
+    const existing = JSON.parse(fs.readFileSync(mutexPath, 'utf8')) as QaDockerMutexRecord;
+    if (existing.run_id !== runId) return false;
+    fs.unlinkSync(mutexPath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    return false;
+  }
+}
+
+interface ProcessedEventRecord {
+  key: string;
+  recorded_at: string;
+}
+
+function getProcessedEventsPath(rootDir: string): string {
+  return path.join(rootDir, 'runtime', 'processed-events.jsonl');
+}
+
+function readActiveProcessedEvents(filePath: string, nowMs: number, retentionDays: number): ProcessedEventRecord[] {
+  if (!fs.existsSync(filePath)) return [];
+  const cutoffMs = nowMs - retentionDays * 86_400_000;
+  const active: ProcessedEventRecord[] = [];
+  for (const line of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const rec = JSON.parse(trimmed) as ProcessedEventRecord;
+      const ts = Date.parse(rec.recorded_at);
+      if (rec.key && Number.isFinite(ts) && ts >= cutoffMs) {
+        active.push(rec);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return active;
+}
+
+export function hasProcessedEvent(
+  rootDir: string,
+  key: string,
+  nowMs: number = Date.now(),
+  retentionDays = 7,
+): boolean {
+  const filePath = getProcessedEventsPath(rootDir);
+  return readActiveProcessedEvents(filePath, nowMs, retentionDays).some((rec) => rec.key === key);
+}
+
+export function recordProcessedEvent(
+  rootDir: string,
+  key: string,
+  nowMs: number = Date.now(),
+  retentionDays = 7,
+): boolean {
+  const filePath = getProcessedEventsPath(rootDir);
+  const ledgerLockTarget = path.join(rootDir, 'runtime', 'ledger.jsonl');
+  return withLedgerLock(ledgerLockTarget, () => {
+    const active = readActiveProcessedEvents(filePath, nowMs, retentionDays);
+    if (active.some((rec) => rec.key === key)) {
+      return false;
+    }
+    active.push({ key, recorded_at: new Date(nowMs).toISOString() });
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const serialized = active.map((r) => JSON.stringify(r)).join('\n') + '\n';
+    fs.writeFileSync(filePath, serialized, 'utf8');
+    return true;
+  });
 }

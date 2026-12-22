@@ -277,6 +277,9 @@ async function main(): Promise<void> {
 
     try {
       fs.cpSync(path.join(rootDir, 'organization'), path.join(tmp, 'organization'), { recursive: true });
+      if (fs.existsSync(path.join(rootDir, 'agents'))) {
+        fs.cpSync(path.join(rootDir, 'agents'), path.join(tmp, 'agents'), { recursive: true });
+      }
       if (fs.existsSync(path.join(rootDir, 'docs'))) {
         fs.cpSync(path.join(rootDir, 'docs'), path.join(tmp, 'docs'), { recursive: true });
       }

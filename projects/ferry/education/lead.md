@@ -17,8 +17,8 @@ permissions:
     - organization/governance/
     - organization/templates/
     - projects/ferry/
-    - C:/toys/ferry-dev/ferry/
-    - C:/toys/ferry-dev/ferry-website/
+    - C:/projects/ferry/
+    - C:/projects/ferry-website/
   write:
     - projects/ferry/education/
     - projects/ferry/knowledge-base/
@@ -28,7 +28,7 @@ permissions:
   external_action: none
 provider_policy: independent-audit
 created_at: "2026-11-23"
-updated_at: "2026-11-23"
+updated_at: "2026-12-21"
 ---
 
 # Ferry Education Lead

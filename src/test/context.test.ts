@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { buildContext, formatContextEnvelope, initProject } from '../context.js';
+import { buildContext, formatContextEnvelope, initProject, listProjectAgents } from '../context.js';
 
 describe('buildContext isolation on Ferry', () => {
   it('blocks ferry-mkt-lead (public-marketing) from reading private-engineering files', () => {
@@ -12,14 +12,14 @@ describe('buildContext isolation on Ferry', () => {
       projectId: 'ferry',
       agentId: 'ferry-mkt-lead',
       briefSources: [
-        'C:/toys/ferry-dev/ferry/CLAUDE.md',
+        'C:/projects/ferry/CLAUDE.md',
         'projects/ferry/development/lead.md',
-        'C:/toys/ferry-dev/ferry-website/PRODUCT.md',
+        'C:/projects/ferry-website/PRODUCT.md',
       ],
     });
 
     const loadedPaths = envelope.files.map((f) => f.path.replace(/\\/g, '/').toLowerCase());
-    assert.ok(!loadedPaths.some((p) => p.includes('/ferry-dev/ferry/claude.md')));
+    assert.ok(!loadedPaths.some((p) => p.includes('/projects/ferry/claude.md')));
     assert.ok(!loadedPaths.some((p) => p.endsWith('/development/lead.md')));
     assert.ok(envelope.skipped.some((s) => s.reason.startsWith('blocked:')));
   });
@@ -146,6 +146,25 @@ describe('buildContext isolation on Ferry', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+  it('discovers agents/roles and auto-prepends agents/shared for Scrum roles', () => {
+    const agents = listProjectAgents(process.cwd(), 'ferry');
+    assert.ok(agents.some((a) => a.agent_id === 'ferry-dev-planner'));
+    assert.ok(agents.some((a) => a.agent_id === 'ferry-qa-engineer'));
+
+    const envelope = buildContext({
+      rootDir: process.cwd(),
+      projectId: 'ferry',
+      agentId: 'ferry-dev-planner',
+      maxFiles: 20,
+      maxTotalChars: 120000,
+    });
+    const loadedPaths = envelope.files.map((f) => f.path.replace(/\\/g, '/').toLowerCase());
+    const sharedIdx = loadedPaths.findIndex((p) => p.endsWith('/agents/shared/00-team-charter.md'));
+    const ctxIdx = loadedPaths.findIndex((p) => p.endsWith('/projects/ferry/project-context.md'));
+    assert.ok(sharedIdx >= 0, 'expected agents/shared/00-team-charter.md to be loaded');
+    assert.ok(ctxIdx > sharedIdx, 'expected agents/shared/* to precede project-context.md');
+    assert.ok(loadedPaths.some((p) => p.endsWith('/agents/shared/05-security-and-isolation.md')));
   });
 });
 

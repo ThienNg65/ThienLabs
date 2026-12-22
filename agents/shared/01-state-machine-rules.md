@@ -1,0 +1,39 @@
+---
+doc_id: STD-FERRY-001
+project_id: ferry
+department: orchestration
+doc_type: team-standard
+owner: chief-of-staff
+status: active
+version: "1.0"
+access_classification: internal
+created_at: "2026-12-21"
+updated_at: "2026-12-21"
+---
+
+# State Machine & Orchestration Rules
+
+## Canonical 10+1 Statuses
+
+- **Non-WIP Statuses:** `Backlog`, `Sprint Ready`, `Planning`, `Plan Review`, `Ready to Implement`, `Ready to Merge`, `Done`, `Blocked`.
+- **WIP-Counted Statuses (Max 2 Active Stories):** `In Progress`, `Code Review`, `Ready to Test`.
+
+## SHA-Pinning & Invalidation
+
+- **Plan Mutation:** Editing the `Technical Plan` section changes `plan_hash` (`sha256:<16hex>`). Any prior `plan_approved` checkpoint is immediately invalidated and requires a fresh `Plan Review`.
+- **PR Commit Mutation:** Any new commit on a PR (`pull_request.synchronize`) changes `head_sha`. Prior `code_approved` and `qa_passed` checkpoints are immediately invalidated. If the story was in `Ready to Test` or `Ready to Merge`, Watchdog reverts Status to `Code Review` and dispatches `dev-reviewer`.
+
+## Retry Caps & Bounded Team Sync
+
+- **Phase Retry Cap:** Maximum 2 rejections in `Plan Review` (`plan_retries`), `Code Review` (`review_retries`), or `Ready to Test` (`qa_retries`). On the 2nd rejection, Watchdog routes the issue to `Blocked` and adds the `team-sync` label.
+- **Team Sync Cap:** Maximum 2 structured exchanges on the GitHub Issue between the blocking role and `sync_target_role`.
+  - If resolved (`sync_resolved`), Watchdog moves the issue to `resume_status` and removes `team-sync`.
+  - If unresolved after 2 exchanges: internal technical/scope deadlocks are deferred to `Backlog` with `sprint-carryover`; hard external dependencies stay `Blocked` with `needs-customer`.
+
+## Lease TTLs & Singleton Docker Mutex
+
+- `po`, `watchdog`: 15 minutes
+- `dev-planner`, `dev-reviewer`: 20 minutes
+- `dev-implementer`: 45 minutes
+- `qa-engineer`: 35 minutes
+- `qa-docker` singleton mutex (`runtime/locks/qa-docker.lock.json`): 25 minutes TTL, protecting shared `127.0.0.1:2299` (`ferry-test-sftp`) and `known_hosts.json`.

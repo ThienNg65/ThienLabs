@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   type AgentContract,
   type ProjectRegistryEntry,
+  SCRUM_ROLES,
   assertAgentContract,
   classificationRank,
   isClassificationTier,
@@ -39,6 +40,15 @@ function isPathInside(candidate: string, allowedPrefix: string, rootDir: string)
 
 export function listProjectAgents(rootDir: string, projectId: string): AgentContract[] {
   const candidates: string[] = [path.join(rootDir, 'organization', 'chief-of-staff.md')];
+  const rolesDir = path.join(rootDir, 'agents', 'roles');
+  if (fs.existsSync(rolesDir)) {
+    const roleFiles = fs
+      .readdirSync(rolesDir, { withFileTypes: true })
+      .filter((f) => f.isFile() && f.name.endsWith('.md'))
+      .map((f) => path.join(rolesDir, f.name))
+      .sort();
+    candidates.push(...roleFiles);
+  }
   const projectDir = path.join(rootDir, 'projects', projectId);
   if (fs.existsSync(projectDir)) {
     for (const entry of fs.readdirSync(projectDir, { withFileTypes: true })) {
@@ -100,8 +110,23 @@ export function buildContext(options: {
 
   const agentRank = classificationRank(agent.access_classification);
 
+  const isScrumRoleAgent = SCRUM_ROLES.some((role) => agent.agent_id === `${projectId}-${role}`);
+  const sharedContextFiles: string[] = [];
+  if (isScrumRoleAgent) {
+    const sharedDir = path.join(rootDir, 'agents', 'shared');
+    if (fs.existsSync(sharedDir)) {
+      const files = fs
+        .readdirSync(sharedDir, { withFileTypes: true })
+        .filter((f) => f.isFile() && f.name.endsWith('.md'))
+        .map((f) => path.join(sharedDir, f.name))
+        .sort();
+      sharedContextFiles.push(...files);
+    }
+  }
+
   // Deterministic candidate list per security-policy.md
   const rawCandidates: string[] = [
+    ...sharedContextFiles,
     project.context_path,
     path.join(rootDir, 'projects', projectId, 'goals-and-metrics.md'),
     ...briefSources.map((s) => (path.isAbsolute(s) ? path.resolve(s) : path.resolve(rootDir, s))),
