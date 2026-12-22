@@ -15,7 +15,9 @@ concurrency:
 jobs:
   handle-scrum-event:
     runs-on: [self-hosted, windows, ferry-scrum]
-    shell: pwsh
+    defaults:
+      run:
+        shell: powershell
     steps:
       - name: Checkout ThienLabs
         uses: actions/checkout@v4

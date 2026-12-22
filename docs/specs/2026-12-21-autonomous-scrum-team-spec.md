@@ -4,7 +4,7 @@ project_id: ferry
 department: orchestration
 doc_type: architecture-spec
 owner: chief-of-staff
-status: proposed
+status: active
 version: "1.0"
 access_classification: internal
 sources:
@@ -19,7 +19,7 @@ sources:
   - .github/workflows/phase-tags.yml
 supersedes: null
 created_at: "2026-12-21"
-updated_at: "2026-12-21"
+updated_at: "2026-12-22"
 ---
 
 # Architecture & Requirements Specification: Autonomous Scrum Team for The Ferry Project
