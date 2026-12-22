@@ -14,6 +14,14 @@ import { approveTask, completeTask, dispatchTask, getLedgerPath, retryTask } fro
 import { readLedger } from './ledger.js';
 import { parseMarkdownFile } from './parser.js';
 import { validateRepo } from './validate.js';
+import {
+  type ScrumEventPayload,
+  getWatchdogStatus,
+  handleScrumEvent,
+  reconcileProject,
+  validateIssueDoDFromGitHub,
+  validateIssueDoRFromGitHub,
+} from './watchdog.js';
 
 function parsePositiveIntFlag(raw: string | undefined, fallback: number, flagName: string): number {
   if (raw === undefined) return fallback;
@@ -36,7 +44,8 @@ Commands:
   retry --brief <path> --failure-class <class> --summary <text>     Record classified retry or trip max_step_retries
   approve --task <id> --decision <approved|rejected> [--notes <t>]  Record Director decision on a paused Level 3 task
   status [--project <id>] [--task <id>]                             Summarize latest task states from runtime/ledger.jsonl
-  simulate [--project <id>] [--json]                                Run isolated end-to-end outer-loop multi-agent simulation`);
+  simulate [--project <id>] [--json]                                Run isolated end-to-end outer-loop multi-agent simulation
+  watchdog <subcommand> [options]                                   Run Watchdog Scrum orchestrator (handle-event|reconcile|validate-dor|validate-dod|status)`);
 }
 
 async function main(): Promise<void> {
@@ -359,6 +368,63 @@ async function main(): Promise<void> {
         status: !leaked ? 'pass' : 'fail',
         details: `loaded=${env.files.length}, skipped=${env.skipped.length}`,
       });
+
+      const mockRunner = {
+        exec(args: string[]): string {
+          const cmd = args.slice(0, 2).join(' ');
+          if (cmd === 'project item-list') {
+            return JSON.stringify({
+              items: [
+                { id: 'item-1', status: 'Ready to Test', iteration: { title: '26.12.C' }, content: { number: 101, repository: 'ThienNg65/ferry' } },
+                { id: 'item-2', status: 'In Progress', iteration: { title: '26.12.C' }, content: { number: 102, repository: 'ThienNg65/ferry' } },
+                { id: 'item-3', status: 'Ready to Implement', iteration: { title: '26.12.C' }, content: { number: 103, repository: 'ThienNg65/ferry' } },
+              ],
+            });
+          }
+          if (cmd === 'project field-list') {
+            return JSON.stringify({
+              fields: [
+                {
+                  id: 'PVTSSF_lAHOBrF1Mc4BrS04zhpmMI0',
+                  name: 'Status',
+                  options: [
+                    { id: 'opt-cr', name: 'Code Review' },
+                    { id: 'opt-ip', name: 'In Progress' },
+                  ],
+                },
+              ],
+            });
+          }
+          return '{}';
+        },
+      };
+      const simPayload: ScrumEventPayload = {
+        event_version: 1,
+        event_type: 'pull_request.synchronize',
+        repo: 'ThienNg65/ferry',
+        issue_number: 101,
+        pr_number: 201,
+        head_sha: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b',
+        entity_id: 'pr-201',
+        actor: 'ThienNg65',
+        idempotency_key: 'sim-101-sync',
+        occurred_at: '2026-12-22T00:00:00.000Z',
+      };
+      const firstEv = handleScrumEvent({ rootDir: tmp, payload: simPayload, runner: mockRunner });
+      const dupEv = handleScrumEvent({ rootDir: tmp, payload: simPayload, runner: mockRunner });
+      const rec = reconcileProject({ rootDir: tmp, runner: mockRunner });
+      const queued103 = rec.actions.some((a) => a.issue_number === 103 && a.action === 'wip_queued');
+      scenarios.push({
+        name: 'scrum-watchdog-event-and-wip',
+        status:
+          firstEv.action === 'sha_pin_invalidated' &&
+          firstEv.to_status === 'Code Review' &&
+          dupEv.deduplicated === true &&
+          queued103
+            ? 'pass'
+            : 'fail',
+        details: `shaAction=${firstEv.action}, dup=${String(dupEv.deduplicated)}, wip=${rec.activeWip}`,
+      });
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -368,6 +434,65 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(report, null, 2));
     if (!ok) process.exitCode = 1;
     return;
+  }
+
+  if (command === 'watchdog') {
+    const [subcommand, ...subRest] = rest;
+    if (subcommand === 'status') {
+      console.log(JSON.stringify(getWatchdogStatus(rootDir), null, 2));
+      return;
+    }
+    if (subcommand === 'handle-event') {
+      const { values } = parseArgs({
+        args: subRest,
+        options: {
+          'event-file': { type: 'string' },
+          'dry-run': { type: 'boolean', default: false },
+        },
+      });
+      if (!values['event-file']) {
+        throw new Error('watchdog handle-event requires --event-file <path>');
+      }
+      const rawFile = JSON.parse(fs.readFileSync(path.resolve(rootDir, values['event-file']), 'utf8')) as Record<string, unknown>;
+      const payload = (rawFile.client_payload ?? rawFile) as ScrumEventPayload;
+      const result = handleScrumEvent({
+        rootDir,
+        payload,
+        dryRun: values['dry-run'],
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    if (subcommand === 'reconcile') {
+      const { values } = parseArgs({
+        args: subRest,
+        options: { 'dry-run': { type: 'boolean', default: false } },
+      });
+      const result = reconcileProject({ rootDir, dryRun: values['dry-run'] });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    if (subcommand === 'validate-dor' || subcommand === 'validate-dod') {
+      const { values } = parseArgs({
+        args: subRest,
+        options: {
+          issue: { type: 'string' },
+          repo: { type: 'string', default: 'ThienNg65/ferry' },
+        },
+      });
+      const issueNumber = parsePositiveIntFlag(values.issue, 0, '--issue');
+      if (!issueNumber) {
+        throw new Error(`watchdog ${subcommand} requires --issue <number>`);
+      }
+      const issues =
+        subcommand === 'validate-dor'
+          ? validateIssueDoRFromGitHub({ repo: values.repo, issueNumber })
+          : validateIssueDoDFromGitHub({ repo: values.repo, issueNumber });
+      console.log(JSON.stringify({ issue_number: issueNumber, ok: issues.length === 0, issues }, null, 2));
+      if (issues.length > 0) process.exitCode = 1;
+      return;
+    }
+    throw new Error(`Unknown watchdog subcommand '${subcommand ?? ''}'`);
   }
 
   throw new Error(`Unknown command '${command}'`);

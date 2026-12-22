@@ -66,38 +66,17 @@ jobs:
               }
             }
 
-            await ensureLabel("phase:qa", "1D76DB", "Current workflow phase: QA.");
-            await ensureLabel("automation:queued", "FBCA04", "Queued for the ThienLabs agent runner.");
+            await ensureLabel("verification", "ddb34c", "Verification and quality audit item.");
             await github.rest.issues.addLabels({
               owner,
               repo,
               issue_number: item.number,
-              labels: ["phase:qa", "automation:queued"]
-            });
-
-            await github.rest.repos.createDispatchEvent({
-              owner,
-              repo,
-              event_type: "thienlabs-task-request",
-              client_payload: {
-                event_version: 1,
-                task_type: "daily-ferry-quality-audit",
-                project_id: "ferry",
-                task_id: "FERRY-DAILY-AUDIT-" + today,
-                issue_number: item.number,
-                target_repositories: [
-                  "ThienNg65/ferry",
-                  "ThienNg65/ferry-release",
-                  "ThienNg65/ferry-website"
-                ],
-                requested_phase: "qa",
-                requested_at: new Date().toISOString()
-              }
+              labels: ["verification"]
             });
 
             await core.summary.addHeading("Ferry daily audit queued").addLink(title, item.html_url).addList([
               "Task: FERRY-DAILY-AUDIT-" + today,
               "Issue: #" + item.number,
-              "Repositories: ferry, ferry-release, ferry-website",
-              "Next step: dispatch to the configured ThienLabs agent runner"
+              "Target Backlog: ThienNg65/ferry",
+              "Next step: PO triages validated audit findings into Ferry Backlog"
             ]).write();

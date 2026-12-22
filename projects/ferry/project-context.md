@@ -8,7 +8,7 @@ status: active
 version: "1.0"
 access_classification: internal
 created_at: "2026-11-23"
-updated_at: "2026-12-21"
+updated_at: "2026-12-22"
 ---
 
 # Ferry Project Context
@@ -39,6 +39,6 @@ updated_at: "2026-12-21"
 
 - **Target Repository (Phases 1-4):** `ThienNg65/ferry` only (`ferry-website` and `ferry-release` event bridges deferred until pilot completion).
 - **Execution Topology:** 100% local on Windows (`C:\projects\*`, isolated issue worktrees under `C:\projects\ferry-worktrees\`).
-- **GitHub Projects v2:** **The Ferry Project** (Private; project number and node IDs populated in Phase 2 after `gh auth refresh -s project`).
+- **GitHub Projects v2:** **The Ferry Project** (Number: `3`, Project Node ID: `PVT_kwHOBrF1Mc4BrS04`, Status Field ID: `PVTSSF_lAHOBrF1Mc4BrS04zhpmMI0`, Iteration Field ID: `PVTIF_lAHOBrF1Mc4BrS04zhpmMTA`).
 - **Sprint Cadence & Naming:** 1-week sprints (`YY.MM.[A|B|C|D|E]`, Monday 09:00 to Sunday 23:59 `Asia/Ho_Chi_Minh`).
 - **Scrum Wiki Home:** [wiki/README.md](wiki/README.md).

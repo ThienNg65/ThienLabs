@@ -1,10 +1,7 @@
-name: Phase Labels
+name: Phase Labels (Deprecated)
 
 on:
-  issues:
-    types: [opened, edited, reopened]
-  pull_request:
-    types: [opened, edited, reopened, synchronize]
+  workflow_dispatch:
 
 permissions:
   issues: write
