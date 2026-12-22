@@ -3,12 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import {
-  FAILURE_CLASSES,
-  type FailureClass,
-  assertExecutionResult,
-  assertTaskBrief,
-} from './contracts.js';
+import { SCRUM_ROLES, type ScrumRole, FAILURE_CLASSES, type FailureClass, assertExecutionResult, assertTaskBrief } from './contracts.js';
 import { buildContext, initProject } from './context.js';
 import { approveTask, completeTask, dispatchTask, getLedgerPath, retryTask } from './dispatch.js';
 import { readLedger } from './ledger.js';
@@ -16,6 +11,9 @@ import { parseMarkdownFile } from './parser.js';
 import { validateRepo } from './validate.js';
 import {
   type ScrumEventPayload,
+  dispatchScrumRoleSession,
+  executeReadyToMerge,
+  generateSprintWikiArtifacts,
   getWatchdogStatus,
   handleScrumEvent,
   reconcileProject,
@@ -490,6 +488,84 @@ async function main(): Promise<void> {
           : validateIssueDoDFromGitHub({ repo: values.repo, issueNumber });
       console.log(JSON.stringify({ issue_number: issueNumber, ok: issues.length === 0, issues }, null, 2));
       if (issues.length > 0) process.exitCode = 1;
+      return;
+    }
+    if (subcommand === 'dispatch-role') {
+      const { values } = parseArgs({
+        args: subRest,
+        options: {
+          role: { type: 'string' },
+          issue: { type: 'string' },
+          sprint: { type: 'string' },
+          repo: { type: 'string', default: 'ThienNg65/ferry' },
+          'dry-run': { type: 'boolean', default: false },
+        },
+      });
+      if (!values.role || !SCRUM_ROLES.includes(values.role as ScrumRole) || !values.sprint) {
+        throw new Error(`watchdog dispatch-role requires --role <${SCRUM_ROLES.join('|')}> --issue <N> --sprint <YY.MM.X>`);
+      }
+      const issueNumber = parsePositiveIntFlag(values.issue, 0, '--issue');
+      if (!issueNumber) throw new Error('watchdog dispatch-role requires --issue <number>');
+      const res = dispatchScrumRoleSession({
+        rootDir,
+        repo: values.repo,
+        role: values.role as ScrumRole,
+        issueNumber,
+        sprint: values.sprint,
+        dryRun: values['dry-run'],
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (subcommand === 'merge-ready') {
+      const { values } = parseArgs({
+        args: subRest,
+        options: {
+          issue: { type: 'string' },
+          repo: { type: 'string', default: 'ThienNg65/ferry' },
+          'dry-run': { type: 'boolean', default: false },
+        },
+      });
+      const issueNumber = parsePositiveIntFlag(values.issue, 0, '--issue');
+      if (!issueNumber) throw new Error('watchdog merge-ready requires --issue <number>');
+      const res = executeReadyToMerge({
+        rootDir,
+        repo: values.repo,
+        issueNumber,
+        dryRun: values['dry-run'],
+      });
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.merged) process.exitCode = 1;
+      return;
+    }
+    if (subcommand === 'retro') {
+      const { values } = parseArgs({
+        args: subRest,
+        options: {
+          sprint: { type: 'string' },
+          dates: { type: 'string', default: 'TBD' },
+          'dry-run': { type: 'boolean', default: false },
+        },
+      });
+      if (!values.sprint) throw new Error('watchdog retro requires --sprint <YY.MM.X>');
+      const ledgerEvents = readLedger(getLedgerPath(rootDir));
+      const res = generateSprintWikiArtifacts({
+        rootDir,
+        sprint: values.sprint,
+        dates: values.dates,
+        shipped: [],
+        carriedOver: [],
+        needsCustomer: [],
+        ledgerStats: {
+          totalEvents: ledgerEvents.length,
+          retries: ledgerEvents.filter((e) => e.status === 'retried').length,
+          blocked: ledgerEvents.filter((e) => e.status === 'blocked').length,
+          timeouts: 0,
+        },
+        retroHighlights: ['Generated via thienlabs watchdog retro'],
+        dryRun: values['dry-run'],
+      });
+      console.log(JSON.stringify(res, null, 2));
       return;
     }
     throw new Error(`Unknown watchdog subcommand '${subcommand ?? ''}'`);

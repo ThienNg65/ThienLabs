@@ -33,6 +33,7 @@ Canonical reference for agents and operators interacting with the `thienlabs` ru
 | `approve` | Record Director decision on a paused Level 3 task | `--task`, `--decision`, `--notes` | Updates `APR-*.md` + appends `approved` / `rejected` |
 | `status` | Inspect latest task states in `runtime/ledger.jsonl` | `--project`, `--task` | JSON array of latest `LedgerEvent` per task |
 | `simulate` | Run isolated end-to-end outer-loop multi-agent simulation | `--project`, `--json` | JSON report `{ ok, scenarios[] }` (exit `0`/`1`) |
+| `watchdog` | Run Scrum Watchdog orchestrator | `handle-event`, `reconcile`, `validate-dor`, `validate-dod`, `dispatch-role`, `merge-ready`, `retro`, `status` | Mutates Project v2, leases, worktrees, or wiki artifacts |
 
 ## GitHub Approval & Phase Automation
 

@@ -1,12 +1,22 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   type IssueCheckpoint,
   type IssueLease,
   type ProjectStatus,
+  ROLE_LEASE_TTL_MINUTES,
   type ScrumRole,
   type ValidationIssue,
 } from './contracts.js';
+import {
+  type ScrumDispatchEnvelope,
+  type SessionLaunchResult,
+  type SessionLauncher,
+  createDefaultSessionLauncher,
+  prepareScrumDispatch,
+} from './dispatch.js';
 import {
   FERRY_PROJECT_CONFIG,
   type GhRunner,
@@ -23,13 +33,16 @@ import {
   listProjectItems,
   removeIssueLabel,
   resolveProjectStatusOptions,
+  squashMergePr,
   updateProjectItemStatus,
 } from './github.js';
 import {
+  acquireIssueLease,
   assertValidScrumTransition,
   countActiveWip,
   reapExpiredLeases,
   recordProcessedEvent,
+  releaseIssueLease,
 } from './ledger.js';
 import { parseCheckpointComment } from './parser.js';
 import { validateIssueDoD, validateIssueDoR } from './validate.js';
@@ -505,4 +518,376 @@ export function getWatchdogStatus(rootDir: string): {
     qa_docker_locked: fs.existsSync(path.join(locksDir, 'qa-docker.lock.json')),
     processed_events_file_exists: fs.existsSync(path.join(rootDir, 'runtime', 'processed-events.jsonl')),
   };
+}
+
+export interface GitRunner {
+  exec(args: string[]): string;
+}
+
+export const defaultGitRunner: GitRunner = {
+  exec(args: string[]): string {
+    return execFileSync('git', args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  },
+};
+
+export function getWorktreePath(workspaceRoot: string, issueNumber: number, kind: 'impl' | 'qa'): string {
+  const folder = kind === 'qa' ? `qa-issue-${issueNumber}` : `issue-${issueNumber}`;
+  return path.join(workspaceRoot, 'ferry-worktrees', folder);
+}
+
+export function ensureIssueWorktree(options: {
+  repoDir: string;
+  workspaceRoot: string;
+  issueNumber: number;
+  slug: string;
+  kind: 'impl' | 'qa';
+  headSha?: string | null;
+  git?: GitRunner;
+}): string {
+  const {
+    repoDir,
+    workspaceRoot,
+    issueNumber,
+    slug,
+    kind,
+    headSha = null,
+    git = defaultGitRunner,
+  } = options;
+  const worktreePath = getWorktreePath(workspaceRoot, issueNumber, kind);
+  fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+
+  if (kind === 'qa') {
+    if (fs.existsSync(worktreePath)) {
+      git.exec(['-C', repoDir, 'worktree', 'remove', '--force', worktreePath]);
+    }
+    const targetRef = headSha ?? 'origin/main';
+    git.exec(['-C', repoDir, 'fetch', 'origin']);
+    git.exec(['-C', repoDir, 'worktree', 'add', '--detach', worktreePath, targetRef]);
+    return worktreePath;
+  }
+
+  const safeSlug = slug
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32) || 'story';
+  const branchName = `scrum/issue-${issueNumber}-${safeSlug}`;
+  git.exec(['-C', repoDir, 'fetch', 'origin', 'main']);
+  if (!fs.existsSync(worktreePath)) {
+    git.exec(['-C', repoDir, 'worktree', 'add', '-B', branchName, worktreePath, 'origin/main']);
+  }
+  return worktreePath;
+}
+
+export function removeIssueWorktree(options: {
+  repoDir: string;
+  workspaceRoot: string;
+  issueNumber: number;
+  kind: 'impl' | 'qa';
+  git?: GitRunner;
+}): void {
+  const { repoDir, workspaceRoot, issueNumber, kind, git = defaultGitRunner } = options;
+  const worktreePath = getWorktreePath(workspaceRoot, issueNumber, kind);
+  if (fs.existsSync(worktreePath)) {
+    git.exec(['-C', repoDir, 'worktree', 'remove', '--force', worktreePath]);
+  }
+  git.exec(['-C', repoDir, 'worktree', 'prune']);
+}
+
+export function dispatchScrumRoleSession(options: {
+  rootDir: string;
+  repo: string;
+  role: ScrumRole;
+  issueNumber: number;
+  sprint: string;
+  headSha?: string | null;
+  worktreePath?: string | null;
+  runner?: GhRunner;
+  launcher?: SessionLauncher;
+  dryRun?: boolean;
+  nowMs?: number;
+}): {
+  dispatched: boolean;
+  reason: string;
+  run_id?: string;
+  envelope?: ScrumDispatchEnvelope;
+  launch_result?: SessionLaunchResult;
+} {
+  const {
+    rootDir,
+    repo,
+    role,
+    issueNumber,
+    sprint,
+    headSha = null,
+    worktreePath = null,
+    runner = defaultGhRunner,
+    launcher = createDefaultSessionLauncher(rootDir),
+    dryRun = false,
+    nowMs = Date.now(),
+  } = options;
+
+  const runId = `${new Date(nowMs).toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${crypto.randomBytes(3).toString('hex')}`;
+  const ttlMinutes = ROLE_LEASE_TTL_MINUTES[role];
+
+  if (!dryRun) {
+    const acquired = acquireIssueLease(rootDir, {
+      issue_number: issueNumber,
+      role,
+      run_id: runId,
+      pid: process.pid,
+      acquired_at: new Date(nowMs).toISOString(),
+      lease_expires_at: new Date(nowMs + ttlMinutes * 60_000).toISOString(),
+      head_sha: headSha,
+    });
+    if (!acquired) {
+      return {
+        dispatched: false,
+        reason: `lease_busy: issue #${issueNumber} already has an active lease`,
+      };
+    }
+  }
+
+  try {
+    const issue = getIssue(repo, issueNumber, runner);
+    const comments = listIssueComments(repo, issueNumber, runner).map((c) => c.body);
+    const envelope = prepareScrumDispatch({
+      rootDir,
+      projectId: 'ferry',
+      role,
+      issueNumber,
+      issueTitle: issue.title,
+      issueBody: issue.body,
+      comments,
+      sprint,
+      headSha,
+      worktreePath,
+      runId,
+    });
+    const launchResult = launcher.launch(envelope);
+    return {
+      dispatched: launchResult.accepted,
+      reason: launchResult.accepted ? `Launched ${role} (${launchResult.transport})` : 'Launcher rejected session',
+      run_id: runId,
+      envelope,
+      launch_result: launchResult,
+    };
+  } catch (err) {
+    if (!dryRun) {
+      releaseIssueLease(rootDir, issueNumber, runId);
+    }
+    throw err;
+  }
+}
+
+export function executeReadyToMerge(options: {
+  rootDir: string;
+  repo: string;
+  issueNumber: number;
+  repoDir?: string;
+  workspaceRoot?: string;
+  config?: ProjectV2Config;
+  runner?: GhRunner;
+  git?: GitRunner;
+  dryRun?: boolean;
+}): {
+  merged: boolean;
+  pr_number?: number;
+  validation_issues: ValidationIssue[];
+  reason: string;
+} {
+  const {
+    rootDir,
+    repo,
+    issueNumber,
+    repoDir = 'C:\\projects\\ferry',
+    workspaceRoot = 'C:\\projects',
+    config = FERRY_PROJECT_CONFIG,
+    runner = defaultGhRunner,
+    git = defaultGitRunner,
+    dryRun = false,
+  } = options;
+
+  const validationIssues = validateIssueDoDFromGitHub({ repo, issueNumber, runner });
+  if (validationIssues.length > 0) {
+    return {
+      merged: false,
+      validation_issues: validationIssues,
+      reason: `DoD failed (${validationIssues.map((i) => i.code).join(', ')})`,
+    };
+  }
+
+  const pr = findLinkedPr(repo, issueNumber, runner);
+  if (!pr) {
+    return {
+      merged: false,
+      validation_issues: [],
+      reason: `No linked open PR found for issue #${issueNumber}`,
+    };
+  }
+
+  if (!dryRun) {
+    squashMergePr(repo, pr.number, runner);
+    const items = listProjectItems(config, runner);
+    const item = items.find((i) => i.issueNumber === issueNumber);
+    if (item) {
+      transitionProjectItem({
+        config,
+        item,
+        fromStatus: item.status ?? 'Ready to Merge',
+        toStatus: 'Done',
+        issueNumber,
+        runner,
+        dryRun: false,
+      });
+    }
+    removeIssueWorktree({ repoDir, workspaceRoot, issueNumber, kind: 'impl', git });
+    removeIssueWorktree({ repoDir, workspaceRoot, issueNumber, kind: 'qa', git });
+    void rootDir;
+  }
+
+  return {
+    merged: true,
+    pr_number: pr.number,
+    validation_issues: [],
+    reason: dryRun ? `Dry-run DoD passed for PR #${pr.number}` : `Squash-merged PR #${pr.number} and moved issue #${issueNumber} to Done`,
+  };
+}
+
+export function generateSprintWikiArtifacts(options: {
+  rootDir: string;
+  sprint: string;
+  dates: string;
+  shipped: Array<{ issue: number; title: string; pr: number }>;
+  carriedOver: Array<{ issue: number; title: string; reason: string }>;
+  needsCustomer: Array<{ issue: number; title: string }>;
+  ledgerStats: { totalEvents: number; retries: number; blocked: number; timeouts: number };
+  retroHighlights: string[];
+  dryRun?: boolean;
+}): {
+  summaryPath: string;
+  retroPath: string;
+  teamLogPath: string;
+  sprintsIndexPath: string;
+} {
+  const {
+    rootDir,
+    sprint,
+    dates,
+    shipped,
+    carriedOver,
+    needsCustomer,
+    ledgerStats,
+    retroHighlights,
+    dryRun = false,
+  } = options;
+  const today = new Date().toISOString().slice(0, 10);
+  const wikiRoot = path.join(rootDir, 'projects', 'ferry', 'wiki');
+  const sprintDir = path.join(wikiRoot, 'sprints', sprint);
+  const summaryPath = path.join(sprintDir, `${sprint}-summary.md`);
+  const retroPath = path.join(sprintDir, `${sprint}-retro.md`);
+  const teamLogPath = path.join(wikiRoot, 'team-log.md');
+  const sprintsIndexPath = path.join(wikiRoot, 'sprints', 'README.md');
+
+  const safeId = sprint.replace(/\./g, '-');
+  const shippedLines =
+    shipped.length > 0
+      ? shipped.map((s) => `- #${s.issue}: ${s.title} (PR #${s.pr})`).join('\n')
+      : '- None in this sprint.';
+  const carriedLines =
+    carriedOver.length > 0
+      ? carriedOver.map((c) => `- #${c.issue}: ${c.title} (${c.reason})`).join('\n')
+      : '- None.';
+  const customerLines =
+    needsCustomer.length > 0
+      ? needsCustomer.map((n) => `- #${n.issue}: ${n.title}`).join('\n')
+      : '- None.';
+  const highlightLines =
+    retroHighlights.length > 0
+      ? retroHighlights.map((h) => `- ${h}`).join('\n')
+      : '- No process anomalies recorded.';
+
+  const summaryDoc = `---
+doc_id: WIKI-FERRY-SUM-${safeId}
+project_id: ferry
+department: orchestration
+doc_type: sprint-summary
+owner: ferry-watchdog
+status: active
+version: "1.0"
+access_classification: internal
+created_at: "${today}"
+updated_at: "${today}"
+---
+
+# Ferry Sprint ${sprint} Delivery Summary (${dates})
+
+Back to [Sprint Index](../README.md) | [Wiki Home](../../README.md).
+
+## Shipped Features & Fixes
+${shippedLines}
+
+## Carried Over to Next Sprint
+${carriedLines}
+
+## Needs Customer Action
+${customerLines}
+`;
+
+  const retroDoc = `---
+doc_id: WIKI-FERRY-RETRO-${safeId}
+project_id: ferry
+department: orchestration
+doc_type: sprint-retro
+owner: ferry-watchdog
+status: active
+version: "1.0"
+access_classification: internal
+created_at: "${today}"
+updated_at: "${today}"
+---
+
+# Ferry Sprint ${sprint} Retrospective (${dates})
+
+Back to [Sprint Index](../README.md) | [Wiki Home](../../README.md).
+
+## Ledger Metrics
+- **Total Events:** ${ledgerStats.totalEvents}
+- **Phase Retries:** ${ledgerStats.retries}
+- **Blocked / Team Sync:** ${ledgerStats.blocked}
+- **Timeout Recoveries:** ${ledgerStats.timeouts}
+
+## Observations & Checklist Improvements
+${highlightLines}
+`;
+
+  if (!dryRun) {
+    fs.mkdirSync(sprintDir, { recursive: true });
+    fs.writeFileSync(summaryPath, summaryDoc, 'utf8');
+    fs.writeFileSync(retroPath, retroDoc, 'utf8');
+
+    if (fs.existsSync(teamLogPath)) {
+      const existingLog = fs.readFileSync(teamLogPath, 'utf8');
+      const heading = `## ${today}: Sprint ${sprint} Close & Retrospective`;
+      if (!existingLog.includes(heading)) {
+        const entry = `\n${heading}\n\n- **Shipped:** ${shipped.length} stories | **Carried Over:** ${carriedOver.length} | **Needs Customer:** ${needsCustomer.length}.\n- **Artifacts:** [${sprint}-summary.md](sprints/${sprint}/${sprint}-summary.md), [${sprint}-retro.md](sprints/${sprint}/${sprint}-retro.md).\n`;
+        fs.writeFileSync(teamLogPath, existingLog.trimEnd() + '\n' + entry, 'utf8');
+      }
+    }
+
+    if (fs.existsSync(sprintsIndexPath)) {
+      const existingIdx = fs.readFileSync(sprintsIndexPath, 'utf8');
+      const row = `| \`${sprint}\` | ${dates} | \`ThienNg65/ferry\` | ${shipped.length} | ${carriedOver.length} | Pending | [Summary](${sprint}/${sprint}-summary.md) | [Retro](${sprint}/${sprint}-retro.md) |`;
+      const rowPattern = new RegExp(`^\\|\\s*\\\`${sprint.replace(/\./g, '\\.')}\\\`.*$`, 'm');
+      const updatedIdx = rowPattern.test(existingIdx)
+        ? existingIdx.replace(rowPattern, row)
+        : existingIdx.trimEnd() + '\n' + row + '\n';
+      fs.writeFileSync(sprintsIndexPath, updatedIdx, 'utf8');
+    }
+  }
+
+  return { summaryPath, retroPath, teamLogPath, sprintsIndexPath };
 }
