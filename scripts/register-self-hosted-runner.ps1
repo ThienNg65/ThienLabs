@@ -37,12 +37,29 @@ if (-not $tokenResp.token) { throw 'Failed to obtain runner registration token v
 
 Push-Location $RunnerDir
 try {
-  & .\config.cmd --url "https://github.com/$repo" --token $tokenResp.token --name $RunnerName --labels $labels --work _work --unattended --replace
+  if (Test-Path (Join-Path $RunnerDir '.runner')) {
+    $removeResp = gh api "repos/$repo/actions/runners/remove-token" -X POST | ConvertFrom-Json
+    if (-not $removeResp.token) { throw 'Failed to obtain runner remove token via gh api.' }
+    & .\config.cmd remove --token $removeResp.token
+    if ($LASTEXITCODE -ne 0) { throw "config.cmd remove failed with exit code $LASTEXITCODE" }
+  }
+
+  $configArgs = @(
+    '--url', "https://github.com/$repo",
+    '--token', $tokenResp.token,
+    '--name', $RunnerName,
+    '--labels', $labels,
+    '--work', '_work',
+    '--unattended',
+    '--replace'
+  )
+  if ($InstallService) {
+    $configArgs += '--runasservice'
+  }
+  & .\config.cmd @configArgs
   if ($LASTEXITCODE -ne 0) { throw "config.cmd failed with exit code $LASTEXITCODE" }
 
   if ($InstallService) {
-    & .\svc.cmd install
-    & .\svc.cmd start
     Write-Host 'Self-hosted runner installed and started as a Windows service.'
   } else {
     Write-Host "Runner configured. Start interactively with: $RunnerDir\run.cmd (or re-run with -InstallService in an Admin shell)."
