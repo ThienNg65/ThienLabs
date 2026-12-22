@@ -17,7 +17,7 @@ jobs:
     runs-on: [self-hosted, windows, ferry-scrum]
     defaults:
       run:
-        shell: powershell
+        shell: cmd
     steps:
       - name: Checkout ThienLabs
         uses: actions/checkout@v4
@@ -26,9 +26,8 @@ jobs:
         env:
           EVENT_JSON: ${{ toJson(github.event) }}
         run: |
-          New-Item -ItemType Directory -Force -Path thienlabs-event | Out-Null
-          [System.IO.File]::WriteAllText((Join-Path $PWD "thienlabs-event/event.json"), $env:EVENT_JSON, [System.Text.UTF8Encoding]::new($false))
-          node -e "const e=require('./thienlabs-event/event.json'); if(!e.client_payload || e.client_payload.event_version !== 1) process.exit(1); console.log('Validated event:', e.client_payload.event_type, 'issue #' + e.client_payload.issue_number);"
+          if not exist thienlabs-event mkdir thienlabs-event
+          node -e "const fs=require('fs'); fs.writeFileSync('thienlabs-event/event.json', process.env.EVENT_JSON); const e=JSON.parse(process.env.EVENT_JSON); if(!e.client_payload || e.client_payload.event_version !== 1) process.exit(1); console.log('Validated event:', e.client_payload.event_type, 'issue #' + e.client_payload.issue_number);"
 
       - name: Upload event artifact
         uses: actions/upload-artifact@v4
@@ -38,7 +37,9 @@ jobs:
           retention-days: 30
 
       - name: Build runtime if needed and run Watchdog
+        env:
+          GH_TOKEN: ${{ secrets.THIENLABS_GH_PROJECT_TOKEN || github.token }}
         run: |
-          if (-not (Test-Path "node_modules")) { npm ci --registry=https://registry.npmjs.org }
-          npm run build
+          if not exist node_modules call npm ci --registry=https://registry.npmjs.org
+          call npm run build
           node dist/cli.js watchdog handle-event --event-file thienlabs-event/event.json
