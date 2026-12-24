@@ -23,6 +23,7 @@ import {
   getLatestTaskState,
   readLedger,
   recordLedgerTransition,
+  resolveRuntimeDir,
   withLedgerLock,
 } from './ledger.js';
 import { parseMarkdownFile, parseProjectRegistry } from './parser.js';
@@ -544,7 +545,7 @@ export class AntigravityQueueLauncher implements SessionLauncher {
   constructor(private readonly rootDir: string) {}
 
   launch(envelope: ScrumDispatchEnvelope): SessionLaunchResult {
-    const queueDir = path.join(this.rootDir, 'runtime', 'dispatch-queue');
+    const queueDir = path.join(resolveRuntimeDir(this.rootDir), 'dispatch-queue');
     fs.mkdirSync(queueDir, { recursive: true });
     const queueFile = path.join(queueDir, `${envelope.run_id}.json`);
     const fd = fs.openSync(queueFile, 'wx');
@@ -569,7 +570,7 @@ export class CliExecLauncher implements SessionLauncher {
   ) {}
 
   launch(envelope: ScrumDispatchEnvelope): SessionLaunchResult {
-    const logsDir = path.join(this.rootDir, 'runtime', 'logs');
+    const logsDir = path.join(resolveRuntimeDir(this.rootDir), 'logs');
     fs.mkdirSync(logsDir, { recursive: true });
     const logFile = path.join(logsDir, `${envelope.run_id}.log`);
     const fullInput = `${envelope.system_instruction}\n\n${envelope.prompt}`;

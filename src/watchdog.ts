@@ -40,9 +40,11 @@ import {
   acquireIssueLease,
   assertValidScrumTransition,
   countActiveWip,
+  readIssueLease,
   reapExpiredLeases,
   recordProcessedEvent,
   releaseIssueLease,
+  resolveRuntimeDir,
 } from './ledger.js';
 import { parseCheckpointComment } from './parser.js';
 import { validateIssueDoD, validateIssueDoR } from './validate.js';
@@ -146,6 +148,12 @@ function resolveCheckpointTransition(cp: IssueCheckpoint): {
   reason: string;
 } | null {
   switch (cp.result) {
+    case 'po_groomed':
+      return {
+        toStatus: 'Sprint Ready',
+        dispatchedRole: 'dev-planner',
+        reason: 'PO groomed story; advancing to Sprint Ready',
+      };
     case 'plan_submitted':
       return {
         toStatus: 'Plan Review',
@@ -242,7 +250,9 @@ export function handleScrumEvent(options: {
   payload: ScrumEventPayload;
   config?: ProjectV2Config;
   runner?: GhRunner;
+  launcher?: SessionLauncher;
   dryRun?: boolean;
+  autoDispatch?: boolean;
   nowMs?: number;
 }): WatchdogActionResult {
   const {
@@ -250,7 +260,9 @@ export function handleScrumEvent(options: {
     payload,
     config = FERRY_PROJECT_CONFIG,
     runner = defaultGhRunner,
+    launcher,
     dryRun = false,
+    autoDispatch = false,
     nowMs = Date.now(),
   } = options;
 
@@ -341,6 +353,27 @@ export function handleScrumEvent(options: {
           // ignore missing label
         }
       }
+      if (autoDispatch) {
+        const activeLease = readIssueLease(rootDir, payload.issue_number);
+        if (activeLease) {
+          releaseIssueLease(rootDir, payload.issue_number, activeLease.run_id);
+        }
+        if (plan.dispatchedRole === 'watchdog' && plan.toStatus === 'Ready to Merge') {
+          executeReadyToMerge({ rootDir, repo: payload.repo, issueNumber: payload.issue_number, config, runner });
+        } else if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
+          dispatchScrumRoleSession({
+            rootDir,
+            repo: payload.repo,
+            role: plan.dispatchedRole,
+            issueNumber: payload.issue_number,
+            sprint: latest.sprint,
+            headSha: latest.head_sha,
+            runner,
+            launcher,
+            nowMs,
+          });
+        }
+      }
     }
 
     return {
@@ -365,7 +398,10 @@ export function reconcileProject(options: {
   rootDir: string;
   config?: ProjectV2Config;
   runner?: GhRunner;
+  launcher?: SessionLauncher;
   dryRun?: boolean;
+  autoDispatch?: boolean;
+  defaultSprint?: string;
   nowMs?: number;
   isPidAlive?: (pid: number) => boolean;
 }): {
@@ -377,7 +413,10 @@ export function reconcileProject(options: {
     rootDir,
     config = FERRY_PROJECT_CONFIG,
     runner = defaultGhRunner,
+    launcher,
     dryRun = false,
+    autoDispatch = false,
+    defaultSprint = '26.12.C',
     nowMs = Date.now(),
     isPidAlive,
   } = options;
@@ -400,6 +439,18 @@ export function reconcileProject(options: {
         runner,
         dryRun,
       });
+      if (autoDispatch && !dryRun && item.repo) {
+        dispatchScrumRoleSession({
+          rootDir,
+          repo: item.repo,
+          role: 'dev-planner',
+          issueNumber: item.issueNumber,
+          sprint: item.iteration ?? defaultSprint,
+          runner,
+          launcher,
+          nowMs,
+        });
+      }
       actions.push({
         action: 'dispatch_planning',
         issue_number: item.issueNumber,
@@ -420,6 +471,26 @@ export function reconcileProject(options: {
           dryRun,
         });
         activeWip += 1;
+        if (autoDispatch && !dryRun && item.repo) {
+          const wtPath = ensureIssueWorktree({
+            repoDir: 'C:\\projects\\ferry',
+            workspaceRoot: 'C:\\projects',
+            issueNumber: item.issueNumber,
+            slug: `issue-${item.issueNumber}`,
+            kind: 'impl',
+          });
+          dispatchScrumRoleSession({
+            rootDir,
+            repo: item.repo,
+            role: 'dev-implementer',
+            issueNumber: item.issueNumber,
+            sprint: item.iteration ?? defaultSprint,
+            worktreePath: wtPath,
+            runner,
+            launcher,
+            nowMs,
+          });
+        }
         actions.push({
           action: 'start_implementation',
           issue_number: item.issueNumber,
@@ -500,7 +571,8 @@ export function getWatchdogStatus(rootDir: string): {
   qa_docker_locked: boolean;
   processed_events_file_exists: boolean;
 } {
-  const locksDir = path.join(rootDir, 'runtime', 'locks');
+  const runtimeDir = resolveRuntimeDir(rootDir);
+  const locksDir = path.join(runtimeDir, 'locks');
   const activeLeases: IssueLease[] = [];
   if (fs.existsSync(locksDir)) {
     for (const entry of fs.readdirSync(locksDir, { withFileTypes: true })) {
@@ -516,7 +588,7 @@ export function getWatchdogStatus(rootDir: string): {
   return {
     active_leases: activeLeases,
     qa_docker_locked: fs.existsSync(path.join(locksDir, 'qa-docker.lock.json')),
-    processed_events_file_exists: fs.existsSync(path.join(rootDir, 'runtime', 'processed-events.jsonl')),
+    processed_events_file_exists: fs.existsSync(path.join(runtimeDir, 'processed-events.jsonl')),
   };
 }
 

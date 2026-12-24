@@ -457,6 +457,7 @@ async function main(): Promise<void> {
         rootDir,
         payload,
         dryRun: values['dry-run'],
+        autoDispatch: !values['dry-run'],
       });
       console.log(JSON.stringify(result, null, 2));
       return;
@@ -466,7 +467,11 @@ async function main(): Promise<void> {
         args: subRest,
         options: { 'dry-run': { type: 'boolean', default: false } },
       });
-      const result = reconcileProject({ rootDir, dryRun: values['dry-run'] });
+      const result = reconcileProject({
+        rootDir,
+        dryRun: values['dry-run'],
+        autoDispatch: !values['dry-run'],
+      });
       console.log(JSON.stringify(result, null, 2));
       return;
     }

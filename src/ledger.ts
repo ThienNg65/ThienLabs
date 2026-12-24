@@ -417,8 +417,13 @@ export function canStartImplementation(statuses: readonly ProjectStatus[], limit
   return countActiveWip(statuses) < limit;
 }
 
+export function resolveRuntimeDir(rootDir: string): string {
+  const override = process.env.THIENLABS_RUNTIME_ROOT?.trim();
+  return path.join(override || rootDir, 'runtime');
+}
+
 export function getIssueLeasePath(rootDir: string, issueNumber: number): string {
-  return path.join(rootDir, 'runtime', 'locks', `issue-${issueNumber}.lock.json`);
+  return path.join(resolveRuntimeDir(rootDir), 'locks', `issue-${issueNumber}.lock.json`);
 }
 
 export function acquireIssueLease(rootDir: string, lease: IssueLease): boolean {
@@ -470,7 +475,7 @@ export function reapExpiredLeases(
   nowMs: number = Date.now(),
   isPidAlive?: (pid: number) => boolean,
 ): IssueLease[] {
-  const locksDir = path.join(rootDir, 'runtime', 'locks');
+  const locksDir = path.join(resolveRuntimeDir(rootDir), 'locks');
   if (!fs.existsSync(locksDir)) return [];
   const reaped: IssueLease[] = [];
 
@@ -507,7 +512,7 @@ interface QaDockerMutexRecord {
 }
 
 function getQaDockerMutexPath(rootDir: string): string {
-  return path.join(rootDir, 'runtime', 'locks', 'qa-docker.lock.json');
+  return path.join(resolveRuntimeDir(rootDir), 'locks', 'qa-docker.lock.json');
 }
 
 export function acquireQaDockerMutex(
@@ -573,7 +578,7 @@ interface ProcessedEventRecord {
 }
 
 function getProcessedEventsPath(rootDir: string): string {
-  return path.join(rootDir, 'runtime', 'processed-events.jsonl');
+  return path.join(resolveRuntimeDir(rootDir), 'processed-events.jsonl');
 }
 
 function readActiveProcessedEvents(filePath: string, nowMs: number, retentionDays: number): ProcessedEventRecord[] {
@@ -613,7 +618,7 @@ export function recordProcessedEvent(
   retentionDays = 7,
 ): boolean {
   const filePath = getProcessedEventsPath(rootDir);
-  const ledgerLockTarget = path.join(rootDir, 'runtime', 'ledger.jsonl');
+  const ledgerLockTarget = path.join(resolveRuntimeDir(rootDir), 'ledger.jsonl');
   return withLedgerLock(ledgerLockTarget, () => {
     const active = readActiveProcessedEvents(filePath, nowMs, retentionDays);
     if (active.some((rec) => rec.key === key)) {

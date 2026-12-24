@@ -39,6 +39,7 @@ jobs:
       - name: Build runtime if needed and run Watchdog
         env:
           GH_TOKEN: ${{ secrets.THIENLABS_GH_PROJECT_TOKEN || github.token }}
+          THIENLABS_RUNTIME_ROOT: C:\projects\ThienLabs
         run: |
           if not exist node_modules call npm ci --registry=https://registry.npmjs.org
           call npm run build
