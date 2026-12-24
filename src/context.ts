@@ -132,8 +132,12 @@ export function buildContext(options: {
     ...briefSources.map((s) => (path.isAbsolute(s) ? path.resolve(s) : path.resolve(rootDir, s))),
   ];
 
+  const externalIndexFiles = isScrumRoleAgent
+    ? ['PRODUCT.md', 'CLAUDE.md', '.claude/PROJECT_MAP.md']
+    : ['PRODUCT.md', 'DESIGN.md', 'CLAUDE.md', '.claude/PROJECT_MAP.md'];
+
   for (const extRepo of project.external_repos) {
-    for (const indexFile of ['PRODUCT.md', 'DESIGN.md', 'CLAUDE.md', '.claude/PROJECT_MAP.md']) {
+    for (const indexFile of externalIndexFiles) {
       const candidate = path.join(extRepo.localPath, indexFile);
       if (fs.existsSync(candidate)) {
         rawCandidates.push(candidate);

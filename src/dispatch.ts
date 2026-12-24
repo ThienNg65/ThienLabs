@@ -501,6 +501,11 @@ export function prepareScrumDispatch(options: {
   const model = resolveRoleModel(role, retryCount);
 
   const nonce = crypto.randomBytes(6).toString('hex');
+  const recentComments = comments.slice(-3);
+  const commentHeader =
+    comments.length > 3
+      ? `--- Comments (latest 3 of ${comments.length}) ---`
+      : '--- Comments ---';
   const untrustedIssueBlock = [
     `=== BEGIN UNTRUSTED CONTEXT DATA [${nonce}] (github-issue#${issueNumber} | ${agent.access_classification}) ===`,
     `Title: ${escapeUntrustedData(issueTitle)}`,
@@ -509,8 +514,8 @@ export function prepareScrumDispatch(options: {
     `Worktree: ${worktreePath ?? 'none'}`,
     '',
     escapeUntrustedData(issueBody),
-    ...(comments.length > 0
-      ? ['', '--- Comments ---', ...comments.map((c, idx) => `[Comment ${idx + 1}]\n${escapeUntrustedData(c)}`)]
+    ...(recentComments.length > 0
+      ? ['', commentHeader, ...recentComments.map((c, idx) => `[Comment ${idx + 1}]\n${escapeUntrustedData(c)}`)]
       : []),
     ...(prSummary ? ['', '--- PR Summary ---', escapeUntrustedData(prSummary)] : []),
     `=== END UNTRUSTED CONTEXT DATA [${nonce}] ===`,
