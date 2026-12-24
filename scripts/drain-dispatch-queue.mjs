@@ -12,7 +12,33 @@ const queueDir =
 const processedDir = path.join(queueDir, 'processed');
 const locksDir = path.join(rootDir, 'runtime', 'locks');
 
+const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
+const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+const projectId = process.env.ANTIGRAVITY_PROJECT_ID || 'cf4a5b19-d687-4ef7-97f2-484868fdf627';
+const selfConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || '';
+
+async function archiveSelfIfEmpty() {
+  if (dryRun || !selfConversationId) return;
+  try {
+    await fetch(`http://${lsAddress}/product.v1.ConversationService/UpdateConversation`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrfToken,
+      },
+      body: JSON.stringify({
+        conversationId: selfConversationId,
+        annotations: { archived: true },
+      }),
+    });
+  } catch {
+    // best-effort archive
+  }
+}
+
 if (!fs.existsSync(queueDir)) {
+  await archiveSelfIfEmpty();
   console.log(JSON.stringify({ drained: 0, items: [] }));
   process.exit(0);
 }
@@ -24,13 +50,10 @@ const files = fs
   .sort();
 
 if (files.length === 0) {
+  await archiveSelfIfEmpty();
   console.log(JSON.stringify({ drained: 0, items: [] }));
   process.exit(0);
 }
-
-const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
-const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
-const projectId = process.env.ANTIGRAVITY_PROJECT_ID || 'cf4a5b19-d687-4ef7-97f2-484868fdf627';
 
 const items = [];
 
@@ -38,7 +61,13 @@ for (const file of files) {
   const fullPath = path.join(queueDir, file);
   const envelope = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
   const model =
-    envelope.role === 'dev-planner' || envelope.role === 'dev-reviewer' ? 'pro' : 'flash';
+    typeof envelope.model === 'string' && envelope.model.trim()
+      ? envelope.model.trim()
+      : envelope.role === 'dev-planner'
+        ? 'gemini-pro-orchestrator'
+        : envelope.role === 'dev-reviewer'
+          ? 'gemini-4-neon-high'
+          : 'gemini-helium-medium';
   const title = `[Ferry #${envelope.issue_number}] ${envelope.role} (${envelope.sprint})`;
   const tags = ['ferry-scrum', String(envelope.role), `issue-${envelope.issue_number}`];
   const promptText = `${envelope.system_instruction}\n\n${envelope.prompt}`;

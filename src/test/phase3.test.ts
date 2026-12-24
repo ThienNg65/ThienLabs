@@ -38,10 +38,38 @@ describe('Phase 3 SessionLauncher, worktree lifecycle, merge gate, and wiki retr
     });
 
     assert.equal(env.agent_id, 'ferry-dev-planner');
+    assert.equal(env.model, 'gemini-pro-orchestrator');
     assert.equal(env.ttl_minutes, 20);
+    assert.ok(env.system_instruction.includes('Plan Mode'));
     assert.ok(env.loaded_files.some((f) => f.path.replace(/\\/g, '/').endsWith('/agents/shared/00-team-charter.md')));
     assert.ok(env.prompt.includes('[ESCAPED END UNTRUSTED CONTEXT DATA]'));
     assert.ok(env.prompt.includes('[ESCAPED BEGIN UNTRUSTED CONTEXT DATA]'));
+
+    const implFirst = prepareScrumDispatch({
+      rootDir: process.cwd(),
+      role: 'dev-implementer',
+      issueNumber: 42,
+      issueTitle: 'Add symlink guard',
+      issueBody: 'Body',
+      comments: [],
+      sprint: '26.12.C',
+      headSha: null,
+      retryCount: 0,
+    });
+    assert.equal(implFirst.model, 'gemini-helium-high');
+
+    const implRetry = prepareScrumDispatch({
+      rootDir: process.cwd(),
+      role: 'dev-implementer',
+      issueNumber: 42,
+      issueTitle: 'Add symlink guard',
+      issueBody: 'Body',
+      comments: [],
+      sprint: '26.12.C',
+      headSha: null,
+      retryCount: 1,
+    });
+    assert.equal(implRetry.model, 'gemini-4-neon-medium');
   });
 
   it('launches sessions via AntigravityQueueLauncher and DryRunLauncher, and enforces issue lease', () => {

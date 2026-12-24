@@ -361,6 +361,12 @@ export function handleScrumEvent(options: {
         if (plan.dispatchedRole === 'watchdog' && plan.toStatus === 'Ready to Merge') {
           executeReadyToMerge({ rootDir, repo: payload.repo, issueNumber: payload.issue_number, config, runner });
         } else if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
+          const nextRetryCount =
+            latest.result === 'plan_changes_requested' ||
+            latest.result === 'code_changes_requested' ||
+            latest.result === 'qa_failed'
+              ? latest.retry_count + 1
+              : latest.retry_count;
           dispatchScrumRoleSession({
             rootDir,
             repo: payload.repo,
@@ -368,6 +374,7 @@ export function handleScrumEvent(options: {
             issueNumber: payload.issue_number,
             sprint: latest.sprint,
             headSha: latest.head_sha,
+            retryCount: nextRetryCount,
             runner,
             launcher,
             nowMs,
@@ -677,6 +684,7 @@ export function dispatchScrumRoleSession(options: {
   sprint: string;
   headSha?: string | null;
   worktreePath?: string | null;
+  retryCount?: number;
   runner?: GhRunner;
   launcher?: SessionLauncher;
   dryRun?: boolean;
@@ -696,6 +704,7 @@ export function dispatchScrumRoleSession(options: {
     sprint,
     headSha = null,
     worktreePath = null,
+    retryCount = 0,
     runner = defaultGhRunner,
     launcher = createDefaultSessionLauncher(rootDir),
     dryRun = false,
@@ -737,6 +746,7 @@ export function dispatchScrumRoleSession(options: {
       sprint,
       headSha,
       worktreePath,
+      retryCount,
       runId,
     });
     const launchResult = launcher.launch(envelope);

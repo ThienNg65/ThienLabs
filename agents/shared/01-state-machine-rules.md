@@ -37,3 +37,13 @@ updated_at: "2026-12-21"
 - `dev-implementer`: 45 minutes
 - `qa-engineer`: 35 minutes
 - `qa-docker` singleton mutex (`runtime/locks/qa-docker.lock.json`): 25 minutes TTL, protecting shared `127.0.0.1:2299` (`ferry-test-sftp`) and `known_hosts.json`.
+
+## Model Tier & Context Budget Policy (Helium to Neon)
+
+- **Queue Drainer (`ferry-scrum-queue-drainer`):** `gemini-helium-low` every 5 minutes (fresh 1-turn run, auto-archived when queue is empty).
+- **Watchdog Orchestration:** 0 LLM tokens for events, DoR/DoD, WIP, and squash merges; `gemini-helium-medium` once per week for Sunday Retro & Summary.
+- **PO (`ferry-po`):** `gemini-helium-medium` (`24,000` char context cap).
+- **QA Engineer (`ferry-qa-engineer`):** `gemini-helium-medium` (`32,000` char context cap).
+- **Dev Implementer (`ferry-dev-implementer`):** `gemini-helium-high` (`48,000` char context cap; escalates to `gemini-4-neon-medium` on `retry_count >= 1`).
+- **Dev Planner (`ferry-dev-planner`):** `gemini-pro-orchestrator` in strict Plan Mode (`48,000` char context cap).
+- **Dev Code Reviewer (`ferry-dev-reviewer`):** `gemini-4-neon-high` (`48,000` char context cap).

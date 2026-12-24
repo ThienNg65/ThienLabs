@@ -123,6 +123,36 @@ export const ROLE_LEASE_TTL_MINUTES: Record<ScrumRole, number> = {
   'qa-engineer': 35,
 };
 
+export const ROLE_MODEL_IDS: Record<ScrumRole, string> = {
+  po: 'gemini-helium-medium',
+  watchdog: 'gemini-helium-medium',
+  'dev-planner': 'gemini-pro-orchestrator',
+  'dev-implementer': 'gemini-helium-high',
+  'dev-reviewer': 'gemini-4-neon-high',
+  'qa-engineer': 'gemini-helium-medium',
+};
+
+export const ROLE_RETRY_MODEL_IDS: Partial<Record<ScrumRole, string>> = {
+  'dev-implementer': 'gemini-4-neon-medium',
+};
+
+export const ROLE_MAX_CONTEXT_CHARS: Record<ScrumRole, number> = {
+  po: 24000,
+  watchdog: 20000,
+  'dev-planner': 48000,
+  'dev-implementer': 48000,
+  'dev-reviewer': 48000,
+  'qa-engineer': 32000,
+};
+
+export function resolveRoleModel(role: ScrumRole, retryCount = 0): string {
+  if (retryCount >= 1) {
+    const escalated = ROLE_RETRY_MODEL_IDS[role];
+    if (escalated) return escalated;
+  }
+  return ROLE_MODEL_IDS[role];
+}
+
 export const ROLE_ALLOWED_PHASES: Record<ScrumRole, readonly string[]> = {
   po: ['grooming', 'team_sync'],
   watchdog: ['orchestration', 'merge', 'sprint_lifecycle'],
