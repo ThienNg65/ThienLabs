@@ -9,7 +9,15 @@ import {
   prepareScrumDispatch,
 } from '../dispatch.js';
 import type { GhRunner } from '../github.js';
-import { readGateFailures, readIssueLease, releaseIssueLease } from '../ledger.js';
+import {
+  acquireIssueLease,
+  collectLocalTranscriptMetrics,
+  readGateFailures,
+  readIssueLease,
+  readPhaseMetrics,
+  recordPhaseMetric,
+  releaseIssueLease,
+} from '../ledger.js';
 import { computePlanHash } from '../parser.js';
 import { validateRepo } from '../validate.js';
 import {
@@ -17,9 +25,12 @@ import {
   dispatchScrumRoleSession,
   ensureIssueWorktree,
   executeReadyToMerge,
+  formatStoryMetricsReport,
   generateSprintWikiArtifacts,
+  handleScrumEvent,
   reconcileProject,
   removeIssueWorktree,
+  summarizeSprintRetroMetrics,
 } from '../watchdog.js';
 
 const HEAD_SHA = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b';
@@ -374,6 +385,159 @@ ${planText}
 
       const rec = reconcileProject({ rootDir: tmp, runner, launcher, autoDispatch: true });
       assert.ok(rec.actions.some((a) => a.action === 'recovered_stuck_phase' && a.to_status === 'Ready to Test'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('records per-phase metrics from checkpoints including transcript tokens, tool calls, and rework lessons', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-p3-metrics-'));
+    const brainTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-brain-'));
+    const prevBrain = process.env.THIENLABS_BRAIN_ROOT;
+    try {
+      process.env.THIENLABS_BRAIN_ROOT = brainTmp;
+      const convId = 'conv-12345678';
+      const logsDir = path.join(brainTmp, convId, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({ role: 'model', toolCalls: [{ name: 'read_file' }, { name: 'edit_file' }] }),
+          JSON.stringify({ type: 'tool_call', name: 'run_command', output: 'ok '.repeat(80) }),
+        ].join('\n'),
+        'utf8',
+      );
+
+      const tm = collectLocalTranscriptMetrics(convId);
+      assert.equal(tm.toolCalls, 2);
+      assert.ok(tm.estTokens > 50);
+
+      fs.cpSync(path.join(process.cwd(), 'organization'), path.join(tmp, 'organization'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'agents'), path.join(tmp, 'agents'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'projects', 'ferry'), path.join(tmp, 'projects', 'ferry'), { recursive: true });
+
+      acquireIssueLease(tmp, {
+        issue_number: 77,
+        role: 'dev-reviewer',
+        run_id: 'run-77',
+        pid: process.pid,
+        conversation_id: convId,
+        acquired_at: new Date(Date.now() - 30_000).toISOString(),
+        lease_expires_at: new Date(Date.now() + 600_000).toISOString(),
+        head_sha: HEAD_SHA,
+      });
+
+      const runner: GhRunner = {
+        exec(args: string[]): string {
+          const cmd = args.slice(0, 2).join(' ');
+          if (args[0] === 'api' && args[1]?.includes('/comments')) {
+            return JSON.stringify([
+              {
+                id: 99,
+                user: { login: 'ThienNg65' },
+                created_at: '',
+                body: `<!-- thienlabs-checkpoint:v1 -->\n\`\`\`yaml\nschema_version: 1\nevent_id: "e-rework"\nissue_number: 77\nsprint: "26.12.C"\nrole: "dev-reviewer"\nphase: "code_review"\nresult: "code_changes_requested"\npr_number: 88\nhead_sha: "${HEAD_SHA}"\nplan_hash: null\nretry_count: 0\nsync_target_role: null\nresume_status: null\nevidence:\n  - "Missing edge-case test for empty path"\nnext_action: "add regression test"\n\`\`\``,
+              },
+            ]);
+          }
+          if (cmd === 'project item-list') {
+            return JSON.stringify({
+              items: [{ id: 'i77', status: 'Code Review', iteration: { title: '26.12.C' }, content: { number: 77, repository: 'ThienNg65/ferry' } }],
+            });
+          }
+          if (cmd === 'project field-list') {
+            return JSON.stringify({
+              fields: [{ id: 'PVTSSF_lAHOBrF1Mc4BrS04zhpmMI0', name: 'Status', options: [{ id: 'opt-ip', name: 'In Progress' }] }],
+            });
+          }
+          return '{}';
+        },
+      };
+
+      const res = handleScrumEvent({
+        rootDir: tmp,
+        payload: {
+          event_version: 1,
+          event_type: 'issue_comment.created',
+          repo: 'ThienNg65/ferry',
+          issue_number: 77,
+          pr_number: null,
+          head_sha: null,
+          entity_id: 'c99',
+          actor: 'ThienNg65',
+          occurred_at: new Date().toISOString(),
+        },
+        runner,
+        autoDispatch: false,
+      });
+      assert.equal(res.action, 'transitioned');
+
+      const recorded = readPhaseMetrics(tmp, { issueNumber: 77 });
+      assert.equal(recorded.length, 1);
+      assert.equal(recorded[0]?.role, 'dev-reviewer');
+      assert.equal(recorded[0]?.rework_round, 0);
+      assert.equal(recorded[0]?.tool_calls, 2);
+      assert.ok((recorded[0]?.est_tokens ?? 0) > 50);
+      assert.ok((recorded[0]?.duration_sec ?? 0) >= 25);
+      assert.equal(recorded[0]?.lesson, 'add regression test: Missing edge-case test for empty path');
+    } finally {
+      if (prevBrain === undefined) delete process.env.THIENLABS_BRAIN_ROOT;
+      else process.env.THIENLABS_BRAIN_ROOT = prevBrain;
+      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(brainTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('posts Story Delivery & Phase Metrics table on merge and summarizes sprint retro metrics', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-p3-story-table-'));
+    try {
+      recordPhaseMetric(tmp, {
+        timestamp: new Date().toISOString(),
+        issue_number: 42,
+        sprint: '26.12.C',
+        role: 'dev-planner',
+        status_from: 'Planning',
+        status_to: 'Plan Review',
+        outcome: 'plan_ready',
+        rework_round: 0,
+        duration_sec: 45,
+        tool_calls: 6,
+        est_tokens: 1200,
+        model: 'gemini-4-neon-high',
+      });
+      recordPhaseMetric(tmp, {
+        timestamp: new Date().toISOString(),
+        issue_number: 42,
+        sprint: '26.12.C',
+        role: 'dev-reviewer',
+        status_from: 'Code Review',
+        status_to: 'In Progress',
+        outcome: 'code_changes_requested',
+        rework_round: 1,
+        duration_sec: 90,
+        tool_calls: 10,
+        est_tokens: 2400,
+        model: 'gemini-4-neon-high',
+        lesson: 'Add unit test for null branch',
+      });
+
+      const metrics = readPhaseMetrics(tmp, { issueNumber: 42 });
+      const report = formatStoryMetricsReport({
+        issueNumber: 42,
+        prNumber: 388,
+        headSha: HEAD_SHA,
+        metrics,
+        gateFailures: [],
+      });
+      assert.ok(report.includes('### Story Delivery & Phase Metrics'));
+      assert.ok(report.includes('| **Total** | | | **1 rework(s)** | **2m 15s** | **16** | **3600** | |'));
+      assert.ok(report.includes('### Captured Lessons & Gate Holds'));
+      assert.ok(report.includes('Add unit test for null branch'));
+
+      const retro = summarizeSprintRetroMetrics(metrics, []);
+      assert.ok(retro.some((l) => l.includes('2 phases recorded, 16 tool calls, 3600 est. tokens')));
+      assert.ok(retro.some((l) => l.includes('Rework triggered by dev-reviewer (1 time(s))')));
+      assert.ok(retro.some((l) => l.includes('Add unit test for null branch')));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -9,6 +9,7 @@ import {
   ROLE_LEASE_TTL_MINUTES,
   type ScrumRole,
   type ValidationIssue,
+  resolveRoleModel,
 } from './contracts.js';
 import {
   type ScrumDispatchEnvelope,
@@ -38,12 +39,18 @@ import {
   updateProjectItemStatus,
 } from './github.js';
 import {
+  type GateFailureRecord,
+  type PhaseMetricRecord,
   acquireIssueLease,
   assertValidScrumTransition,
+  collectLocalTranscriptMetrics,
   countActiveWip,
+  readGateFailures,
   readIssueLease,
+  readPhaseMetrics,
   reapExpiredLeases,
   recordGateFailure,
+  recordPhaseMetric,
   recordProcessedEvent,
   releaseIssueLease,
   resolveRuntimeDir,
@@ -355,8 +362,42 @@ export function handleScrumEvent(options: {
           // ignore missing label
         }
       }
+      const activeLease = readIssueLease(rootDir, payload.issue_number);
+      const acquiredMs = activeLease?.acquired_at ? Date.parse(activeLease.acquired_at) : Number.NaN;
+      const durationSec = Number.isFinite(acquiredMs)
+        ? Math.max(0, Math.round((Date.now() - acquiredMs) / 1000))
+        : 0;
+      const conversationId =
+        activeLease?.conversation_id ??
+        (activeLease?.run_id && activeLease.run_id !== 'manual' ? activeLease.run_id : undefined);
+      const transcriptMetrics = collectLocalTranscriptMetrics(conversationId ?? '');
+      const isReworkOrBlock =
+        latest.result === 'plan_changes_requested' ||
+        latest.result === 'code_changes_requested' ||
+        latest.result === 'qa_failed' ||
+        latest.result === 'blocked';
+      const lessonDetail =
+        latest.evidence.length > 0
+          ? `${latest.next_action}: ${latest.evidence.join('; ')}`
+          : latest.next_action;
+      recordPhaseMetric(rootDir, {
+        timestamp: new Date().toISOString(),
+        issue_number: payload.issue_number,
+        sprint: latest.sprint,
+        role: latest.role,
+        status_from: currentStatus,
+        status_to: plan.toStatus,
+        outcome: latest.result,
+        rework_round: latest.retry_count,
+        duration_sec: durationSec,
+        tool_calls: transcriptMetrics.toolCalls,
+        est_tokens: transcriptMetrics.estTokens,
+        model: resolveRoleModel(latest.role),
+        conversation_id: conversationId,
+        lesson: isReworkOrBlock ? lessonDetail.trim() : undefined,
+      });
+
       if (autoDispatch) {
-        const activeLease = readIssueLease(rootDir, payload.issue_number);
         if (activeLease) {
           releaseIssueLease(rootDir, payload.issue_number, activeLease.run_id);
         }
@@ -981,10 +1022,18 @@ export function executeReadyToMerge(options: {
         dryRun: false,
       });
     }
+    const storyMetrics = readPhaseMetrics(rootDir, { issueNumber });
+    const issueGateFailures = readGateFailures(rootDir).filter((g) => g.issue_number === issueNumber);
     postIssueComment(
       repo,
       issueNumber,
-      `## Watchdog Merged: PR #${pr.number}\n\nAll DoD checks (\`DOD-1..7\`) passed at \`${pr.headRefOid}\`. Squash-merged to \`main\`, cleaned up local worktrees, and moved Project #3 Status to \`Done\`.`,
+      formatStoryMetricsReport({
+        issueNumber,
+        prNumber: pr.number,
+        headSha: pr.headRefOid,
+        metrics: storyMetrics,
+        gateFailures: issueGateFailures,
+      }),
       runner,
     );
     removeIssueWorktree({ repoDir, workspaceRoot, issueNumber, kind: 'impl', git });
@@ -1147,4 +1196,126 @@ ${highlightLines}
   }
 
   return { summaryPath, retroPath, teamLogPath, sprintsIndexPath };
+}
+
+function formatDurationSec(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+}
+
+export function formatStoryMetricsReport(options: {
+  issueNumber: number;
+  prNumber: number;
+  headSha: string;
+  metrics: PhaseMetricRecord[];
+  gateFailures: GateFailureRecord[];
+}): string {
+  const header = `## Watchdog Merged: PR #${options.prNumber}\n\nAll DoD checks (\`DOD-1..7\`) passed at \`${options.headSha}\`. Squash-merged to \`main\`, cleaned up local worktrees, and moved Project #3 Status to \`Done\`.`;
+  if (options.metrics.length === 0) {
+    return `${header}\n\n### Story Delivery & Phase Metrics\n\nNo phase metrics were recorded for #${options.issueNumber}.`;
+  }
+
+  let totalDuration = 0;
+  let totalTools = 0;
+  let totalTokens = 0;
+  let reworkEvents = 0;
+  const rows: string[] = [];
+
+  for (const m of options.metrics) {
+    totalDuration += m.duration_sec;
+    totalTools += m.tool_calls;
+    totalTokens += m.est_tokens;
+    if (
+      m.rework_round > 0 ||
+      m.outcome === 'plan_changes_requested' ||
+      m.outcome === 'code_changes_requested' ||
+      m.outcome === 'qa_failed'
+    ) {
+      reworkEvents += 1;
+    }
+    rows.push(
+      `| ${m.status_from} -> ${m.status_to} | \`${m.role}\` | \`${m.model}\` | ${m.rework_round} | ${formatDurationSec(m.duration_sec)} | ${m.tool_calls} | ${m.est_tokens} | \`${m.outcome}\` |`,
+    );
+  }
+
+  const table = [
+    '### Story Delivery & Phase Metrics',
+    '',
+    '| Phase | Role | Model | Rework Round | Duration | Tool Calls | Est. Tokens | Outcome |',
+    '|---|---|---|---:|---:|---:|---:|---|',
+    ...rows,
+    `| **Total** | | | **${reworkEvents} rework(s)** | **${formatDurationSec(totalDuration)}** | **${totalTools}** | **${totalTokens}** | |`,
+  ].join('\n');
+
+  const lessons = options.metrics
+    .filter((m) => typeof m.lesson === 'string' && m.lesson.trim().length > 0)
+    .map((m) => `- \`${m.role}\` (${m.outcome}): ${m.lesson!.trim()}`);
+  const holds = options.gateFailures.map(
+    (g) => `- Gate hold \`${g.failed_codes.join(', ')}\` (${g.responsible_role}): ${g.summary}`,
+  );
+  const notes = [...lessons, ...holds];
+  if (notes.length === 0) {
+    return `${header}\n\n${table}`;
+  }
+  return `${header}\n\n${table}\n\n### Captured Lessons & Gate Holds\n\n${notes.join('\n')}`;
+}
+
+export function summarizeSprintRetroMetrics(
+  metrics: PhaseMetricRecord[],
+  gateFailures: GateFailureRecord[],
+): string[] {
+  const highlights: string[] = [];
+  if (metrics.length > 0) {
+    let totalTokens = 0;
+    let totalTools = 0;
+    let totalDuration = 0;
+    const reworkByRole = new Map<string, number>();
+    const lessons: string[] = [];
+
+    for (const m of metrics) {
+      totalTokens += m.est_tokens;
+      totalTools += m.tool_calls;
+      totalDuration += m.duration_sec;
+      if (
+        m.outcome === 'plan_changes_requested' ||
+        m.outcome === 'code_changes_requested' ||
+        m.outcome === 'qa_failed'
+      ) {
+        reworkByRole.set(m.role, (reworkByRole.get(m.role) ?? 0) + 1);
+      }
+      if (m.lesson && m.lesson.trim().length > 0) {
+        lessons.push(`#${m.issue_number} (${m.role}, ${m.outcome}): ${m.lesson.trim()}`);
+      }
+    }
+
+    highlights.push(
+      `Phase metrics: ${metrics.length} phases recorded, ${totalTools} tool calls, ${totalTokens} est. tokens, ${formatDurationSec(totalDuration)} total duration.`,
+    );
+    for (const [role, count] of reworkByRole.entries()) {
+      highlights.push(`Rework triggered by ${role} (${count} time(s)); review role checklist for root cause.`);
+    }
+    for (const lesson of lessons.slice(0, 10)) {
+      highlights.push(`Lesson ${lesson}`);
+    }
+  } else {
+    highlights.push('Zero phase metrics recorded in the past 7 days.');
+  }
+
+  const failureCounts = new Map<string, number>();
+  for (const gf of gateFailures) {
+    for (const code of gf.failed_codes) {
+      const key = `${gf.responsible_role}:${code}`;
+      failureCounts.set(key, (failureCounts.get(key) ?? 0) + 1);
+    }
+  }
+  if (failureCounts.size > 0) {
+    for (const [k, count] of failureCounts.entries()) {
+      highlights.push(`Gate failure ${k} occurred ${count} time(s); review role checklist for preventive rule.`);
+    }
+  } else {
+    highlights.push('Zero gate failures recorded in the past 7 days.');
+  }
+
+  return highlights;
 }

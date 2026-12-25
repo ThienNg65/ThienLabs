@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AgentContract,
@@ -674,4 +675,97 @@ export function readGateFailures(rootDir: string, sinceMs?: number): GateFailure
     }
   }
   return results;
+}
+
+export interface PhaseMetricRecord {
+  timestamp: string;
+  issue_number: number;
+  sprint: string;
+  role: ScrumRole;
+  status_from: ProjectStatus;
+  status_to: ProjectStatus;
+  outcome: string;
+  rework_round: number;
+  duration_sec: number;
+  tool_calls: number;
+  est_tokens: number;
+  model: string;
+  conversation_id?: string;
+  lesson?: string;
+}
+
+export function getPhaseMetricsPath(rootDir: string): string {
+  return path.join(resolveRuntimeDir(rootDir), 'phase-metrics.jsonl');
+}
+
+export function recordPhaseMetric(rootDir: string, record: PhaseMetricRecord): void {
+  const filePath = getPhaseMetricsPath(rootDir);
+  withLedgerLock(filePath, () => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.appendFileSync(filePath, JSON.stringify(record) + '\n', 'utf8');
+  });
+}
+
+export function readPhaseMetrics(
+  rootDir: string,
+  options?: { issueNumber?: number; sinceMs?: number },
+): PhaseMetricRecord[] {
+  const filePath = getPhaseMetricsPath(rootDir);
+  if (!fs.existsSync(filePath)) return [];
+  const results: PhaseMetricRecord[] = [];
+  for (const line of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const rec = JSON.parse(trimmed) as PhaseMetricRecord;
+      if (options?.issueNumber !== undefined && rec.issue_number !== options.issueNumber) continue;
+      if (options?.sinceMs !== undefined) {
+        const ts = Date.parse(rec.timestamp);
+        if (!Number.isFinite(ts) || ts < options.sinceMs) continue;
+      }
+      results.push(rec);
+    } catch {
+      continue;
+    }
+  }
+  return results;
+}
+
+export function collectLocalTranscriptMetrics(conversationId: string): {
+  toolCalls: number;
+  estTokens: number;
+} {
+  const trimmed = conversationId.trim();
+  if (!trimmed || !/^[A-Za-z0-9_-]+$/.test(trimmed)) {
+    return { toolCalls: 0, estTokens: 0 };
+  }
+  const brainRoot =
+    process.env.THIENLABS_BRAIN_ROOT?.trim() ||
+    path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  const transcriptPath = path.join(
+    brainRoot,
+    trimmed,
+    '.system_generated',
+    'logs',
+    'transcript.jsonl',
+  );
+  if (!fs.existsSync(transcriptPath)) {
+    return { toolCalls: 0, estTokens: 0 };
+  }
+  try {
+    const raw = fs.readFileSync(transcriptPath, 'utf8');
+    const estTokens = Math.round(Buffer.byteLength(raw, 'utf8') / 4);
+    let toolCalls = 0;
+    for (const line of raw.split(/\r?\n/)) {
+      const entry = line.trim();
+      if (!entry) continue;
+      const matches = entry.match(/"toolCalls"\s*:|"tool_calls"\s*:|"type"\s*:\s*"tool_call"/g);
+      if (matches) {
+        toolCalls += matches.length;
+      }
+    }
+    return { toolCalls, estTokens };
+  } catch {
+    return { toolCalls: 0, estTokens: 0 };
+  }
 }
