@@ -341,15 +341,17 @@ export function handleScrumEvent(options: {
       };
     }
 
-    transitionProjectItem({
-      config,
-      item,
-      fromStatus: currentStatus,
-      toStatus: plan.toStatus,
-      issueNumber: payload.issue_number,
-      runner,
-      dryRun,
-    });
+    if (currentStatus !== plan.toStatus) {
+      transitionProjectItem({
+        config,
+        item,
+        fromStatus: currentStatus,
+        toStatus: plan.toStatus,
+        issueNumber: payload.issue_number,
+        runner,
+        dryRun,
+      });
+    }
 
     if (!dryRun) {
       if (plan.addTeamSync) {
@@ -567,7 +569,28 @@ export function reconcileProject(options: {
         });
       }
     } else if (item.status === 'Ready to Merge' && autoDispatch && !dryRun && item.repo) {
-      if (!readIssueLease(rootDir, item.issueNumber)) {
+      let activeLease = readIssueLease(rootDir, item.issueNumber);
+      if (activeLease) {
+        const acquiredMs = Date.parse(activeLease.acquired_at);
+        const comments = listIssueComments(item.repo, item.issueNumber, runner);
+        const hasNewerCheckpoint = comments.some((comment) => {
+          const commentMs = Date.parse(comment.createdAt);
+          if (!Number.isFinite(commentMs) || (Number.isFinite(acquiredMs) && commentMs < acquiredMs)) {
+            return false;
+          }
+          try {
+            const parsed = parseCheckpointComment(comment.body);
+            return parsed !== null && parsed.role === activeLease?.role;
+          } catch {
+            return false;
+          }
+        });
+        if (hasNewerCheckpoint) {
+          releaseIssueLease(rootDir, item.issueNumber, activeLease.run_id);
+          activeLease = null;
+        }
+      }
+      if (!activeLease) {
         const mergeRes = executeReadyToMerge({
           rootDir,
           repo: item.repo,

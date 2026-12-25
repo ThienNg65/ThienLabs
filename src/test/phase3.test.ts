@@ -542,4 +542,111 @@ ${planText}
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('handles same-status Ready to Merge qa_passed recovery and releases completed leases in reconcileProject', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-p3-same-status-'));
+    try {
+      fs.cpSync(path.join(process.cwd(), 'organization'), path.join(tmp, 'organization'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'agents'), path.join(tmp, 'agents'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'projects', 'ferry'), path.join(tmp, 'projects', 'ferry'), { recursive: true });
+
+      const acquiredAt = new Date(Date.now() - 60_000).toISOString();
+      const commentAt = new Date(Date.now() - 10_000).toISOString();
+      acquireIssueLease(tmp, {
+        issue_number: 42,
+        role: 'qa-engineer',
+        run_id: 'run-qa-rec',
+        pid: process.pid,
+        acquired_at: acquiredAt,
+        lease_expires_at: new Date(Date.now() + 600_000).toISOString(),
+        head_sha: HEAD_SHA,
+      });
+
+      const runner: GhRunner = {
+        exec(args: string[]): string {
+          const cmd = args.slice(0, 2).join(' ');
+          if (args[0] === 'api' && args[1]?.includes('/comments')) {
+            return JSON.stringify([
+              {
+                id: 501,
+                user: { login: 'ThienNg65' },
+                created_at: commentAt,
+                body: `<!-- thienlabs-checkpoint:v1 -->\n\`\`\`yaml\nschema_version: 1\nevent_id: "e-rec"\nissue_number: 42\nsprint: "26.12.C"\nrole: "qa-engineer"\nphase: "qa_verification"\nresult: "qa_passed"\npr_number: 388\nhead_sha: "${HEAD_SHA}"\nplan_hash: null\nretry_count: 0\nsync_target_role: null\nresume_status: null\nevidence:\n  - "AC-1 PASS"\nnext_action: "merge"\n\`\`\``,
+              },
+            ]);
+          }
+          if (cmd === 'project item-list') {
+            return JSON.stringify({
+              items: [{ id: 'i42', status: 'Ready to Merge', iteration: { title: '26.12.C' }, content: { number: 42, repository: 'ThienNg65/ferry' } }],
+            });
+          }
+          if (cmd === 'project field-list') {
+            return JSON.stringify({
+              fields: [{ id: 'PVTSSF_lAHOBrF1Mc4BrS04zhpmMI0', name: 'Status', options: [{ id: 'opt-done', name: 'Done' }] }],
+            });
+          }
+          if (cmd === 'issue view') {
+            return JSON.stringify({
+              number: 42,
+              title: 'Fix',
+              body: '<!-- thienlabs-section:ac:start -->\n- [x] **AC-1:** Done\n<!-- thienlabs-section:ac:end -->',
+              state: 'OPEN',
+              labels: ['bug'],
+              updatedAt: '',
+            });
+          }
+          if (cmd === 'pr list') {
+            return JSON.stringify([
+              { number: 388, state: 'OPEN', isDraft: false, baseRefName: 'main', mergeable: 'MERGEABLE', headRefOid: HEAD_SHA, body: 'Closes #42', title: 'fix: ok' },
+            ]);
+          }
+          if (cmd === 'pr checks') {
+            return JSON.stringify([{ name: 'checks', state: 'FAILURE' }]);
+          }
+          if (cmd === 'pr view') {
+            return JSON.stringify({ commits: [{ messageHeadline: 'fix: ok', messageBody: '' }] });
+          }
+          return '{}';
+        },
+      };
+
+      const res = handleScrumEvent({
+        rootDir: tmp,
+        payload: {
+          event_version: 1,
+          event_type: 'issue_comment.created',
+          repo: 'ThienNg65/ferry',
+          issue_number: 42,
+          pr_number: null,
+          head_sha: null,
+          entity_id: 'c501',
+          actor: 'ThienNg65',
+          occurred_at: commentAt,
+        },
+        runner,
+        launcher: new DryRunLauncher(),
+        autoDispatch: true,
+      });
+      assert.equal(res.action, 'transitioned');
+      assert.notEqual(readIssueLease(tmp, 42)?.run_id, 'run-qa-rec');
+
+      const currentLease = readIssueLease(tmp, 42);
+      if (currentLease) releaseIssueLease(tmp, 42, currentLease.run_id);
+      acquireIssueLease(tmp, {
+        issue_number: 42,
+        role: 'qa-engineer',
+        run_id: 'run-qa-stale-2',
+        pid: process.pid,
+        acquired_at: acquiredAt,
+        lease_expires_at: new Date(Date.now() + 600_000).toISOString(),
+        head_sha: HEAD_SHA,
+      });
+
+      const rec = reconcileProject({ rootDir: tmp, runner, launcher: new DryRunLauncher(), autoDispatch: true });
+      assert.ok(rec.actions.some((a) => a.issue_number === 42 && a.action === 'dod_blocked_diagnosed'));
+      assert.notEqual(readIssueLease(tmp, 42)?.run_id, 'run-qa-stale-2');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
