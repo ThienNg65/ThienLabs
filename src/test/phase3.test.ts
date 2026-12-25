@@ -244,10 +244,16 @@ ${planText}
       },
     };
     const git: GitRunner = { exec: () => '' };
-    const res = executeReadyToMerge({ rootDir: process.cwd(), repo: 'ThienNg65/ferry', issueNumber: 42, runner, git });
-    assert.equal(res.merged, true);
-    assert.equal(res.pr_number, 388);
-    assert.equal(mergedCalls.length, 1);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-p3-merge-'));
+    try {
+      const res = executeReadyToMerge({ rootDir: tmp, repo: 'ThienNg65/ferry', issueNumber: 42, runner, git });
+      assert.equal(res.merged, true);
+      assert.equal(res.pr_number, 388);
+      assert.equal(mergedCalls.length, 1);
+      assert.ok(fs.existsSync(path.join(tmp, 'runtime', 'done-issues', 'issue-42.json')));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('generates valid sprint wiki summary, retro, team-log, and index passing validateRepo', () => {

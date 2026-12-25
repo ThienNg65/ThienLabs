@@ -11,49 +11,112 @@ const queueDir =
     : path.join(rootDir, 'runtime', 'dispatch-queue');
 const processedDir = path.join(queueDir, 'processed');
 const locksDir = path.join(rootDir, 'runtime', 'locks');
+const doneIssuesDir = path.join(rootDir, 'runtime', 'done-issues');
 
 const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
 const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
 const projectId = process.env.ANTIGRAVITY_PROJECT_ID || 'cf4a5b19-d687-4ef7-97f2-484868fdf627';
 const selfConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || '';
 
+const archiveIdleHours = Number(process.env.THIENLABS_ARCHIVE_IDLE_HOURS || 2);
+const deleteArchivedDays = Number(process.env.THIENLABS_DELETE_ARCHIVED_DAYS || 7);
+const deleteDoneImmediately = process.env.THIENLABS_DELETE_DONE_IMMEDIATELY === '1';
+
+async function callConversationService(method, bodyObj) {
+  const res = await fetch(`http://${lsAddress}/product.v1.ConversationService/${method}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'x-antigravity-csrf-token': csrfToken,
+    },
+    body: JSON.stringify(bodyObj),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`${method} failed (${res.status}): ${errText}`);
+  }
+  return res.json();
+}
+
 async function archiveSelfIfEmpty() {
   if (dryRun || !selfConversationId) return;
   try {
-    await fetch(`http://${lsAddress}/product.v1.ConversationService/UpdateConversation`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': csrfToken,
-      },
-      body: JSON.stringify({
-        conversationId: selfConversationId,
-        annotations: { archived: true },
-      }),
+    await callConversationService('UpdateConversation', {
+      conversationId: selfConversationId,
+      annotations: { archived: true },
     });
   } catch {
     // best-effort archive
   }
 }
 
-if (!fs.existsSync(queueDir)) {
-  await archiveSelfIfEmpty();
-  console.log(JSON.stringify({ drained: 0, items: [] }));
-  process.exit(0);
+async function sweepScrumConversations() {
+  const archived = [];
+  const deleted = [];
+  const nowMs = Date.now();
+  const archiveCutoffMs = nowMs - archiveIdleHours * 3_600_000;
+  const deleteCutoffMs = nowMs - deleteArchivedDays * 86_400_000;
+
+  let conversations = [];
+  try {
+    const data = await callConversationService('ListConversations', {
+      pageSize: 100,
+      tags: ['ferry-scrum'],
+      includeArchived: true,
+    });
+    conversations = data?.conversations || [];
+  } catch {
+    return { archived, deleted };
+  }
+
+  for (const conv of conversations) {
+    const id = conv.id;
+    if (!id || id === selfConversationId) continue;
+    const tags = conv.metadata?.tags || [];
+    if (!tags.includes('ferry-scrum')) continue;
+    if (conv.state?.runState !== 'RUN_STATE_IDLE') continue;
+
+    const updateMs = Date.parse(conv.state?.updateTime || conv.metadata?.createTime || '');
+    const isArchived = Boolean(conv.annotations?.archived);
+    const issueTag = tags.find((t) => /^issue-\d+$/.test(t));
+    const isDoneStory = Boolean(
+      issueTag && fs.existsSync(path.join(doneIssuesDir, `${issueTag}.json`)),
+    );
+    const title = conv.annotations?.title || conv.state?.summary || id;
+
+    if (
+      (deleteDoneImmediately && isDoneStory) ||
+      (isArchived && Number.isFinite(updateMs) && updateMs < deleteCutoffMs)
+    ) {
+      if (!dryRun) {
+        await callConversationService('DeleteConversation', { conversationId: id });
+      }
+      deleted.push({ id, title, reason: isDoneStory ? 'done_story' : 'archived_ttl' });
+      continue;
+    }
+
+    if (!isArchived && (isDoneStory || (Number.isFinite(updateMs) && updateMs < archiveCutoffMs))) {
+      if (!dryRun) {
+        await callConversationService('UpdateConversation', {
+          conversationId: id,
+          annotations: { archived: true },
+        });
+      }
+      archived.push({ id, title, reason: isDoneStory ? 'done_story' : 'idle_ttl' });
+    }
+  }
+
+  return { archived, deleted };
 }
 
-const files = fs
-  .readdirSync(queueDir, { withFileTypes: true })
-  .filter((e) => e.isFile() && e.name.endsWith('.json'))
-  .map((e) => e.name)
-  .sort();
-
-if (files.length === 0) {
-  await archiveSelfIfEmpty();
-  console.log(JSON.stringify({ drained: 0, items: [] }));
-  process.exit(0);
-}
+const files = fs.existsSync(queueDir)
+  ? fs
+      .readdirSync(queueDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith('.json'))
+      .map((e) => e.name)
+      .sort()
+  : [];
 
 const items = [];
 
@@ -84,31 +147,13 @@ for (const file of files) {
     continue;
   }
 
-  const res = await fetch(
-    `http://${lsAddress}/product.v1.ConversationService/CreateConversation`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': csrfToken,
-      },
-      body: JSON.stringify({
-        projectId,
-        title,
-        tags,
-        model,
-        prompt: [{ text: promptText }],
-      }),
-    },
-  );
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`CreateConversation failed (${res.status}): ${errText}`);
-  }
-
-  const created = await res.json();
+  const created = await callConversationService('CreateConversation', {
+    projectId,
+    title,
+    tags,
+    model,
+    prompt: [{ text: promptText }],
+  });
   const conversationId = created?.conversation?.id ?? null;
 
   const lockPath = path.join(locksDir, `issue-${envelope.issue_number}.lock.json`);
@@ -130,4 +175,9 @@ for (const file of files) {
   });
 }
 
-console.log(JSON.stringify({ drained: items.length, items }, null, 2));
+const swept = await sweepScrumConversations();
+if (files.length === 0) {
+  await archiveSelfIfEmpty();
+}
+
+console.log(JSON.stringify({ drained: items.length, items, swept }, null, 2));

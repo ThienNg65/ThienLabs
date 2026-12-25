@@ -47,3 +47,9 @@ updated_at: "2026-12-21"
 - **Dev Implementer (`ferry-dev-implementer`):** `gemini-helium-high` (`48,000` char context cap; escalates to `gemini-4-neon-medium` on `retry_count >= 1`).
 - **Dev Planner (`ferry-dev-planner`):** `gemini-pro-orchestrator` in strict Plan Mode (`48,000` char context cap).
 - **Dev Code Reviewer (`ferry-dev-reviewer`):** `gemini-4-neon-high` (`48,000` char context cap).
+
+## Session Memory & Cleanup Policy
+
+- **Done-Story Archive:** When `executeReadyToMerge` completes a story, Watchdog writes `runtime/done-issues/issue-<N>.json`. On the next 5-minute tick, `drain-dispatch-queue.mjs` immediately archives all `RUN_STATE_IDLE` `ferry-scrum` sessions tagged `issue-<N>`.
+- **Idle Session Archive:** Unarchived `RUN_STATE_IDLE` `ferry-scrum` sessions older than `THIENLABS_ARCHIVE_IDLE_HOURS` (default `2` hours) are automatically archived.
+- **Archived Pruning:** Archived `RUN_STATE_IDLE` `ferry-scrum` sessions older than `THIENLABS_DELETE_ARCHIVED_DAYS` (default `7` days) are permanently deleted (`DeleteConversation`). Active (`RUN_STATE_RUNNING`) sessions are never touched.

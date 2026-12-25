@@ -828,7 +828,21 @@ export function executeReadyToMerge(options: {
     }
     removeIssueWorktree({ repoDir, workspaceRoot, issueNumber, kind: 'impl', git });
     removeIssueWorktree({ repoDir, workspaceRoot, issueNumber, kind: 'qa', git });
-    void rootDir;
+    const doneDir = path.join(resolveRuntimeDir(rootDir), 'done-issues');
+    fs.mkdirSync(doneDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(doneDir, `issue-${issueNumber}.json`),
+      JSON.stringify(
+        {
+          issue_number: issueNumber,
+          pr_number: pr.number,
+          completed_at: new Date().toISOString(),
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
   }
 
   return {
