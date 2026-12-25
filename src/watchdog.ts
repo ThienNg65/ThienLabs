@@ -22,20 +22,25 @@ import {
   FERRY_PROJECT_CONFIG,
   type GhRunner,
   type GitHubComment,
+  type GitHubIssue,
   type ProjectItemSummary,
   type ProjectV2Config,
   addIssueLabels,
+  addIssueToProject,
   defaultGhRunner,
   findLinkedPr,
   getIssue,
   getPrChecks,
   getPrCommitMessages,
   listIssueComments,
+  listOpenIssues,
   listProjectItems,
   postIssueComment,
   removeIssueLabel,
+  resolveActiveIteration,
   resolveProjectStatusOptions,
   squashMergePr,
+  updateProjectItemIteration,
   updateProjectItemStatus,
 } from './github.js';
 import {
@@ -319,6 +324,27 @@ export function handleScrumEvent(options: {
     };
   }
 
+  if (payload.event_type === 'issues.opened') {
+    if (!dryRun && !item) {
+      const itemId = addIssueToProject(config, payload.repo, payload.issue_number, runner);
+      const statusOptions = resolveProjectStatusOptions(config, runner);
+      const backlogOpt = statusOptions['Backlog'];
+      if (backlogOpt) {
+        updateProjectItemStatus(config, itemId, backlogOpt, runner);
+      }
+      const activeIter = resolveActiveIteration(config, nowMs, runner);
+      if (activeIter) {
+        updateProjectItemIteration(config, itemId, activeIter.id, runner);
+      }
+    }
+    return {
+      action: 'intake_backlog',
+      issue_number: payload.issue_number,
+      to_status: 'Backlog',
+      reason: `Added issue #${payload.issue_number} to Project #${config.projectNumber} Backlog`,
+    };
+  }
+
   if (payload.event_type === 'issue_comment.created') {
     const comments = listIssueComments(payload.repo, payload.issue_number, runner);
     const { latest } = parseLatestCheckpoints(comments);
@@ -339,6 +365,64 @@ export function handleScrumEvent(options: {
         from_status: currentStatus,
         reason: `Checkpoint result '${latest.result}' requires no status transition`,
       };
+    }
+
+    if (latest.result === 'po_groomed' && !dryRun) {
+      const dorIssues = validateIssueDoRFromGitHub({
+        repo: payload.repo,
+        issueNumber: payload.issue_number,
+        config,
+        runner,
+      });
+      if (dorIssues.length > 0) {
+        const failedCodes = dorIssues.map((v) => v.code);
+        const summary = `DoR failed (${failedCodes.join(', ')})`;
+        recordGateFailure(rootDir, {
+          timestamp: new Date(nowMs).toISOString(),
+          issue_number: payload.issue_number,
+          phase: 'po_grooming',
+          failed_codes: failedCodes,
+          responsible_role: 'po',
+          summary,
+        });
+        const lastComment = comments[comments.length - 1]?.body ?? '';
+        const alreadyPosted =
+          lastComment.includes('Watchdog Gate Hold: `Backlog` -> `Sprint Ready`') &&
+          failedCodes.every((c) => lastComment.includes(c));
+        if (!alreadyPosted) {
+          const lines = dorIssues.map((v) => `- **${v.code}:** ${v.message} (Fix: ${v.fixHint})`);
+          postIssueComment(
+            payload.repo,
+            payload.issue_number,
+            `## Watchdog Gate Hold: \`Backlog\` -> \`Sprint Ready\`\n\nAutonomous grooming for Issue #${payload.issue_number} is paused because the following Definition of Ready checks failed:\n${lines.join('\n')}\n\n**Autonomous Recovery:** Re-dispatching \`po\` to resolve and re-submit.`,
+            runner,
+          );
+        }
+        const activeLease = readIssueLease(rootDir, payload.issue_number);
+        if (activeLease) {
+          releaseIssueLease(rootDir, payload.issue_number, activeLease.run_id);
+        }
+        if (autoDispatch && latest.retry_count < 2) {
+          dispatchScrumRoleSession({
+            rootDir,
+            repo: payload.repo,
+            role: 'po',
+            issueNumber: payload.issue_number,
+            sprint: latest.sprint,
+            retryCount: latest.retry_count + 1,
+            runner,
+            launcher,
+            nowMs,
+          });
+        }
+        return {
+          action: 'dor_blocked_diagnosed',
+          issue_number: payload.issue_number,
+          from_status: currentStatus,
+          validation_issues: dorIssues,
+          reason: summary,
+        };
+      }
     }
 
     if (currentStatus !== plan.toStatus) {
@@ -414,6 +498,59 @@ export function handleScrumEvent(options: {
             launcher,
             autoRecover: true,
           });
+        } else if (latest.result === 'po_groomed') {
+          transitionProjectItem({
+            config,
+            item,
+            fromStatus: 'Sprint Ready',
+            toStatus: 'Planning',
+            issueNumber: payload.issue_number,
+            runner,
+            dryRun: false,
+          });
+          dispatchScrumRoleSession({
+            rootDir,
+            repo: payload.repo,
+            role: 'dev-planner',
+            issueNumber: payload.issue_number,
+            sprint: latest.sprint,
+            runner,
+            launcher,
+            nowMs,
+          });
+        } else if (latest.result === 'plan_approved') {
+          const activeWip = countActiveWip(
+            items.map((i) => i.status).filter((s): s is ProjectStatus => s !== null),
+          );
+          if (activeWip < 2) {
+            transitionProjectItem({
+              config,
+              item,
+              fromStatus: 'Ready to Implement',
+              toStatus: 'In Progress',
+              issueNumber: payload.issue_number,
+              runner,
+              dryRun: false,
+            });
+            const wtPath = ensureIssueWorktree({
+              repoDir: 'C:\\projects\\ferry',
+              workspaceRoot: 'C:\\projects',
+              issueNumber: payload.issue_number,
+              slug: `issue-${payload.issue_number}`,
+              kind: 'impl',
+            });
+            dispatchScrumRoleSession({
+              rootDir,
+              repo: payload.repo,
+              role: 'dev-implementer',
+              issueNumber: payload.issue_number,
+              sprint: latest.sprint,
+              worktreePath: wtPath,
+              runner,
+              launcher,
+              nowMs,
+            });
+          }
         } else if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
           const nextRetryCount =
             latest.result === 'plan_changes_requested' ||
@@ -463,6 +600,8 @@ export function reconcileProject(options: {
   dryRun?: boolean;
   autoDispatch?: boolean;
   defaultSprint?: string;
+  targetRepo?: string;
+  poReplenishTarget?: number;
   nowMs?: number;
   isPidAlive?: (pid: number) => boolean;
 }): {
@@ -478,6 +617,8 @@ export function reconcileProject(options: {
     dryRun = false,
     autoDispatch = false,
     defaultSprint = '26.12.C',
+    targetRepo = 'ThienNg65/ferry',
+    poReplenishTarget = 2,
     nowMs = Date.now(),
     isPidAlive,
   } = options;
@@ -488,6 +629,24 @@ export function reconcileProject(options: {
     items.map((i) => i.status).filter((s): s is ProjectStatus => s !== null),
   );
   const actions: WatchdogActionResult[] = [];
+  const inFlightStatuses: readonly ProjectStatus[] = [
+    'Sprint Ready',
+    'Planning',
+    'Plan Review',
+    'Ready to Implement',
+    'In Progress',
+    'Code Review',
+    'Ready to Test',
+    'Ready to Merge',
+    'Blocked',
+  ];
+  const inFlightIssues = new Set<number>();
+  const doneIssues = new Set<number>();
+  for (const item of items) {
+    if (item.repo !== targetRepo || !item.status) continue;
+    if (item.status === 'Done') doneIssues.add(item.issueNumber);
+    else if (inFlightStatuses.includes(item.status)) inFlightIssues.add(item.issueNumber);
+  }
 
   for (const item of items) {
     if (item.status === 'Sprint Ready') {
@@ -609,6 +768,10 @@ export function reconcileProject(options: {
           reason: mergeRes.reason,
           validation_issues: mergeRes.validation_issues,
         });
+        if (mergeRes.merged) {
+          doneIssues.add(item.issueNumber);
+          inFlightIssues.delete(item.issueNumber);
+        }
       }
     } else if (
       (item.status === 'Plan Review' || item.status === 'Code Review' || item.status === 'Ready to Test') &&
@@ -670,6 +833,82 @@ export function reconcileProject(options: {
               reason: `Reconciler recovered missed '${expectedResult}' transition`,
             });
           }
+        }
+      }
+    }
+  }
+
+  if (autoDispatch && !dryRun && poReplenishTarget > 0) {
+    for (const lease of getWatchdogStatus(rootDir).active_leases) {
+      if (lease.role === 'po') {
+        inFlightIssues.add(lease.issue_number);
+      }
+    }
+    const needed = poReplenishTarget - inFlightIssues.size;
+    if (needed > 0) {
+      let openIssues: GitHubIssue[] = [];
+      try {
+        openIssues = listOpenIssues(targetRepo, 50, runner);
+      } catch {
+        openIssues = [];
+      }
+      const candidates = openIssues
+        .filter(
+          (iss) =>
+            !doneIssues.has(iss.number) &&
+            !inFlightIssues.has(iss.number) &&
+            !iss.labels.includes('needs-customer') &&
+            !readIssueLease(rootDir, iss.number),
+        )
+        .sort((a, b) => {
+          const tier = (labels: string[]): number =>
+            labels.includes('sprint-carryover') ? 0 : labels.includes('bug') ? 1 : 2;
+          const ta = tier(a.labels);
+          const tb = tier(b.labels);
+          if (ta !== tb) return ta - tb;
+          return b.number - a.number;
+        })
+        .slice(0, needed);
+
+      if (candidates.length > 0) {
+        const statusOptions = resolveProjectStatusOptions(config, runner);
+        let activeIter: { id: string; title: string } | null = null;
+        try {
+          activeIter = resolveActiveIteration(config, nowMs, runner);
+        } catch {
+          activeIter = null;
+        }
+        for (const candidate of candidates) {
+          const existing = items.find(
+            (i) => i.repo === targetRepo && i.issueNumber === candidate.number,
+          );
+          const itemId =
+            existing?.itemId || addIssueToProject(config, targetRepo, candidate.number, runner);
+          if (!existing?.status && statusOptions['Backlog']) {
+            updateProjectItemStatus(config, itemId, statusOptions['Backlog'], runner);
+          }
+          if (!existing?.iteration && activeIter) {
+            updateProjectItemIteration(config, itemId, activeIter.id, runner);
+          }
+          const sprintName = existing?.iteration ?? activeIter?.title ?? defaultSprint;
+          dispatchScrumRoleSession({
+            rootDir,
+            repo: targetRepo,
+            role: 'po',
+            issueNumber: candidate.number,
+            sprint: sprintName,
+            runner,
+            launcher,
+            nowMs,
+          });
+          actions.push({
+            action: 'dispatch_po_replenish',
+            issue_number: candidate.number,
+            from_status: 'Backlog',
+            to_status: 'Backlog',
+            dispatched_role: 'po',
+            reason: `Sprint below ${poReplenishTarget} in-flight stories; dispatched PO to groom #${candidate.number}`,
+          });
         }
       }
     }

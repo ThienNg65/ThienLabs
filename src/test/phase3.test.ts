@@ -649,4 +649,214 @@ ${planText}
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('replenishes empty sprint with top 2 open issues via PO and skips when 2 are already in flight', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-p3-po-replenish-'));
+    try {
+      fs.cpSync(path.join(process.cwd(), 'organization'), path.join(tmp, 'organization'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'agents'), path.join(tmp, 'agents'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'projects', 'ferry'), path.join(tmp, 'projects', 'ferry'), { recursive: true });
+
+      const addedItems: string[] = [];
+      const launcher = new DryRunLauncher();
+      const runner: GhRunner = {
+        exec(args: string[]): string {
+          const cmd = args.slice(0, 2).join(' ');
+          if (cmd === 'project item-list') {
+            return JSON.stringify({
+              items: [
+                { id: 'i518', status: 'Done', iteration: { title: '26.12.C' }, content: { number: 518, repository: 'ThienNg65/ferry' } },
+              ],
+            });
+          }
+          if (cmd === 'issue list') {
+            return JSON.stringify([
+              { number: 518, title: 'Already done', body: '', state: 'OPEN', labels: [{ name: 'bug' }], updatedAt: '' },
+              { number: 530, title: 'Blocked customer', body: '', state: 'OPEN', labels: [{ name: 'bug' }, { name: 'needs-customer' }], updatedAt: '' },
+              { number: 525, title: 'Newest bug', body: '', state: 'OPEN', labels: [{ name: 'bug' }], updatedAt: '' },
+              { number: 500, title: 'Older bug', body: '', state: 'OPEN', labels: [{ name: 'bug' }], updatedAt: '' },
+              { number: 490, title: 'Carryover', body: '', state: 'OPEN', labels: [{ name: 'sprint-carryover' }], updatedAt: '' },
+            ]);
+          }
+          if (cmd === 'project field-list') {
+            return JSON.stringify({
+              fields: [{ id: 'PVTSSF_lAHOBrF1Mc4BrS04zhpmMI0', name: 'Status', options: [{ id: 'opt-backlog', name: 'Backlog' }] }],
+            });
+          }
+          if (cmd === 'project item-add') {
+            const urlIdx = args.indexOf('--url');
+            const url = urlIdx >= 0 ? (args[urlIdx + 1] ?? '') : '';
+            addedItems.push(url);
+            return JSON.stringify({ id: `PVTI_${addedItems.length}` });
+          }
+          if (args[0] === 'api' && args[1]?.includes('/comments')) {
+            return '[]';
+          }
+          if (args[0] === 'api' && args[1] === 'graphql') {
+            return JSON.stringify({
+              data: {
+                node: {
+                  field: {
+                    configuration: {
+                      iterations: [{ id: 'iter-1', title: '26.12.C', startDate: '2026-12-21', duration: 7 }],
+                    },
+                  },
+                },
+              },
+            });
+          }
+          return '{}';
+        },
+      };
+
+      const rec = reconcileProject({ rootDir: tmp, runner, launcher, autoDispatch: true });
+      const poActions = rec.actions.filter((a) => a.action === 'dispatch_po_replenish');
+      assert.equal(poActions.length, 2);
+      assert.deepEqual(
+        poActions.map((a) => a.issue_number),
+        [490, 525],
+      );
+      assert.equal(addedItems.length, 2);
+      assert.equal(launcher.launched.length, 2);
+      assert.ok(launcher.launched.every((l) => l.role === 'po'));
+
+      const recSecond = reconcileProject({ rootDir: tmp, runner, launcher, autoDispatch: true });
+      assert.equal(recSecond.actions.filter((a) => a.action === 'dispatch_po_replenish').length, 0);
+      assert.equal(launcher.launched.length, 2);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces DoR on po_groomed and promotes valid po_groomed through Sprint Ready -> Planning', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-p3-po-groomed-'));
+    try {
+      fs.cpSync(path.join(process.cwd(), 'organization'), path.join(tmp, 'organization'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'agents'), path.join(tmp, 'agents'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'projects', 'ferry'), path.join(tmp, 'projects', 'ferry'), { recursive: true });
+
+      let issueBody = 'Incomplete body without story or ac sections';
+      const statusTransitions: string[] = [];
+      const commentsPosted: string[] = [];
+      const launcher = new DryRunLauncher();
+
+      const runner: GhRunner = {
+        exec(args: string[]): string {
+          const cmd = args.slice(0, 2).join(' ');
+          if (cmd === 'project item-list') {
+            return JSON.stringify({
+              items: [{ id: 'i525', status: 'Backlog', iteration: { title: '26.12.C' }, content: { number: 525, repository: 'ThienNg65/ferry' } }],
+            });
+          }
+          if (cmd === 'project field-list') {
+            return JSON.stringify({
+              fields: [
+                {
+                  id: 'PVTSSF_lAHOBrF1Mc4BrS04zhpmMI0',
+                  name: 'Status',
+                  options: [
+                    { id: 'opt-sr', name: 'Sprint Ready' },
+                    { id: 'opt-plan', name: 'Planning' },
+                  ],
+                },
+              ],
+            });
+          }
+          if (cmd === 'issue view') {
+            return JSON.stringify({
+              number: 525,
+              title: 'Fix monitor',
+              body: issueBody,
+              state: 'OPEN',
+              labels: ['bug'],
+              updatedAt: '',
+            });
+          }
+          if (cmd === 'issue comment') {
+            const bIdx = args.indexOf('--body');
+            if (bIdx >= 0 && args[bIdx + 1]) commentsPosted.push(args[bIdx + 1]!);
+            return '';
+          }
+          if (args[0] === 'api' && args[1]?.includes('/comments')) {
+            return JSON.stringify([
+              {
+                id: 700,
+                user: { login: 'ThienNg65' },
+                created_at: new Date().toISOString(),
+                body: `<!-- thienlabs-checkpoint:v1 -->\n\`\`\`yaml\nschema_version: 1\nevent_id: "e-po-1"\nissue_number: 525\nsprint: "26.12.C"\nrole: "po"\nphase: "grooming"\nresult: "po_groomed"\npr_number: null\nhead_sha: null\nplan_hash: null\nretry_count: 0\nsync_target_role: null\nresume_status: null\nevidence:\n  - "Groomed AC-1"\nnext_action: "plan"\n\`\`\``,
+              },
+            ]);
+          }
+          if (args[0] === 'api' && args[1]?.includes('/comments')) {
+            return '[]';
+          }
+          if (args[0] === 'api' && args[1] === 'graphql') {
+            const optArg = args.find((a) => a.startsWith('optionId=')) ?? '';
+            statusTransitions.push(optArg);
+            return '{}';
+          }
+          return '{}';
+        },
+      };
+
+      const failRes = handleScrumEvent({
+        rootDir: tmp,
+        payload: {
+          event_version: 1,
+          event_type: 'issue_comment.created',
+          repo: 'ThienNg65/ferry',
+          issue_number: 525,
+          pr_number: null,
+          head_sha: null,
+          entity_id: 'c700-fail',
+          actor: 'ThienNg65',
+          occurred_at: new Date().toISOString(),
+        },
+        runner,
+        launcher,
+        autoDispatch: true,
+      });
+      assert.equal(failRes.action, 'dor_blocked_diagnosed');
+      assert.equal(commentsPosted.length, 1);
+      assert.ok(commentsPosted[0]?.includes('DOR-1'));
+      assert.equal(launcher.launched[0]?.role, 'po');
+
+      const staleLease = readIssueLease(tmp, 525);
+      if (staleLease) releaseIssueLease(tmp, 525, staleLease.run_id);
+
+      issueBody = [
+        '<!-- thienlabs-section:story:start -->',
+        '- **Target Repo:** `ThienNg65/ferry`',
+        '- **User Value:** Prevent unhandled rejection in monitor.',
+        '- **Out of Scope:** UI redesign.',
+        '<!-- thienlabs-section:story:end -->',
+        '<!-- thienlabs-section:ac:start -->',
+        '- [ ] **AC-1:** Catch refreshOnce rejection cleanly.',
+        '<!-- thienlabs-section:ac:end -->',
+      ].join('\n');
+
+      const passRes = handleScrumEvent({
+        rootDir: tmp,
+        payload: {
+          event_version: 1,
+          event_type: 'issue_comment.created',
+          repo: 'ThienNg65/ferry',
+          issue_number: 525,
+          pr_number: null,
+          head_sha: null,
+          entity_id: 'c700-pass',
+          actor: 'ThienNg65',
+          occurred_at: new Date().toISOString(),
+        },
+        runner,
+        launcher,
+        autoDispatch: true,
+      });
+      assert.equal(passRes.action, 'transitioned');
+      assert.deepEqual(statusTransitions, ['optionId=opt-sr', 'optionId=opt-plan']);
+      assert.equal(launcher.launched[1]?.role, 'dev-planner');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

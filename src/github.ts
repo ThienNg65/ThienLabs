@@ -322,3 +322,139 @@ export function updateProjectItemStatus(
     `optionId=${optionId}`,
   ]);
 }
+
+export function listOpenIssues(
+  repo: string,
+  limit = 50,
+  runner: GhRunner = defaultGhRunner,
+): GitHubIssue[] {
+  const raw = runner.exec([
+    'issue',
+    'list',
+    '--repo',
+    repo,
+    '--state',
+    'open',
+    '--limit',
+    String(limit),
+    '--json',
+    'number,title,body,state,labels,updatedAt',
+  ]);
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return [];
+  const results: GitHubIssue[] = [];
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const num = Number(obj.number ?? 0);
+    if (!Number.isInteger(num) || num <= 0) continue;
+    const rawLabels = Array.isArray(obj.labels) ? obj.labels : [];
+    const labels = rawLabels
+      .map((l) =>
+        l && typeof l === 'object' && !Array.isArray(l)
+          ? String((l as Record<string, unknown>).name ?? '')
+          : typeof l === 'string'
+            ? l
+            : '',
+      )
+      .filter(Boolean);
+    results.push({
+      number: num,
+      title: String(obj.title ?? ''),
+      body: String(obj.body ?? ''),
+      state: String(obj.state ?? 'OPEN'),
+      labels,
+      updatedAt: String(obj.updatedAt ?? ''),
+    });
+  }
+  return results;
+}
+
+export function addIssueToProject(
+  config: ProjectV2Config,
+  repo: string,
+  issueNumber: number,
+  runner: GhRunner = defaultGhRunner,
+): string {
+  const raw = runner.exec([
+    'project',
+    'item-add',
+    String(config.projectNumber),
+    '--owner',
+    config.owner,
+    '--url',
+    `https://github.com/${repo}/issues/${issueNumber}`,
+    '--format',
+    'json',
+  ]);
+  const obj = parseJsonObject(raw);
+  const id = String(obj.id ?? '').trim();
+  if (!id) {
+    throw new Error(`gh project item-add did not return an item id for ${repo}#${issueNumber}`);
+  }
+  return id;
+}
+
+export function resolveActiveIteration(
+  config: ProjectV2Config,
+  nowMs = Date.now(),
+  runner: GhRunner = defaultGhRunner,
+): { id: string; title: string } | null {
+  const query =
+    'query($projectId: ID!) { node(id: $projectId) { ... on ProjectV2 { field(name: "Iteration") { ... on ProjectV2IterationField { configuration { iterations { id title startDate duration } } } } } } }';
+  const raw = runner.exec(['api', 'graphql', '-f', `query=${query}`, '-F', `projectId=${config.projectId}`]);
+  const parsed = parseJsonObject(raw);
+  const data = parsed.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const node = (data as Record<string, unknown>).node;
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
+  const field = (node as Record<string, unknown>).field;
+  if (!field || typeof field !== 'object' || Array.isArray(field)) return null;
+  const conf = (field as Record<string, unknown>).configuration;
+  if (!conf || typeof conf !== 'object' || Array.isArray(conf)) return null;
+  const rawIterations = (conf as Record<string, unknown>).iterations;
+  if (!Array.isArray(rawIterations) || rawIterations.length === 0) return null;
+
+  let firstValid: { id: string; title: string } | null = null;
+  for (const item of rawIterations) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const it = item as Record<string, unknown>;
+    const id = String(it.id ?? '').trim();
+    const title = String(it.title ?? '').trim();
+    if (!id || !title) continue;
+    if (!firstValid) firstValid = { id, title };
+    const startMs = Date.parse(String(it.startDate ?? ''));
+    const durationDays = Number(it.duration ?? 7);
+    if (Number.isFinite(startMs) && Number.isFinite(durationDays) && durationDays > 0) {
+      const endMs = startMs + durationDays * 86_400_000;
+      if (nowMs >= startMs && nowMs < endMs) {
+        return { id, title };
+      }
+    }
+  }
+  return firstValid;
+}
+
+export function updateProjectItemIteration(
+  config: ProjectV2Config,
+  itemId: string,
+  iterationId: string,
+  runner: GhRunner = defaultGhRunner,
+): void {
+  const query =
+    'mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $iterationId: String!) { updateProjectV2ItemFieldValue(input: { projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: { iterationId: $iterationId } }) { projectV2Item { id } } }';
+  runner.exec([
+    'api',
+    'graphql',
+    '-f',
+    `query=${query}`,
+    '-F',
+    `projectId=${config.projectId}`,
+    '-F',
+    `itemId=${itemId}`,
+    '-F',
+    `fieldId=${config.iterationFieldId}`,
+    '-F',
+    `iterationId=${iterationId}`,
+  ]);
+}

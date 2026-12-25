@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -21,6 +22,8 @@ const selfConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || '';
 const archiveIdleHours = Number(process.env.THIENLABS_ARCHIVE_IDLE_HOURS || 2);
 const deleteArchivedDays = Number(process.env.THIENLABS_DELETE_ARCHIVED_DAYS || 7);
 const deleteDoneImmediately = process.env.THIENLABS_DELETE_DONE_IMMEDIATELY === '1';
+const reconcileIntervalMs = Number(process.env.THIENLABS_RECONCILE_INTERVAL_MS || 300_000);
+const lastReconcilePath = path.join(rootDir, 'runtime', 'last-reconcile.txt');
 
 async function callConversationService(method, bodyObj) {
   const res = await fetch(`http://${lsAddress}/product.v1.ConversationService/${method}`, {
@@ -98,6 +101,34 @@ async function sweepScrumConversations() {
   return { archived, deleted };
 }
 
+let reconcileSummary = { skipped: true };
+if (!dryRun) {
+  const cliPath = path.join(rootDir, 'dist', 'cli.js');
+  if (fs.existsSync(cliPath)) {
+    const lastMs = fs.existsSync(lastReconcilePath)
+      ? Number(fs.readFileSync(lastReconcilePath, 'utf8').trim())
+      : 0;
+    const nowMs = Date.now();
+    if (!Number.isFinite(lastMs) || nowMs - lastMs >= reconcileIntervalMs) {
+      fs.mkdirSync(path.dirname(lastReconcilePath), { recursive: true });
+      fs.writeFileSync(lastReconcilePath, String(nowMs), 'utf8');
+      try {
+        const rawOut = execFileSync(process.execPath, [cliPath, 'watchdog', 'reconcile'], {
+          cwd: rootDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 90_000,
+        });
+        reconcileSummary = JSON.parse(rawOut);
+      } catch (err) {
+        reconcileSummary = {
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+  }
+}
+
 const files = fs.existsSync(queueDir)
   ? fs
       .readdirSync(queueDir, { withFileTypes: true })
@@ -165,4 +196,4 @@ for (const file of files) {
 
 const swept = await sweepScrumConversations();
 
-console.log(JSON.stringify({ drained: items.length, items, swept }, null, 2));
+console.log(JSON.stringify({ reconcile: reconcileSummary, drained: items.length, items, swept }, null, 2));
