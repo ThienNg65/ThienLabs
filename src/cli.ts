@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { SCRUM_ROLES, type ScrumRole, FAILURE_CLASSES, type FailureClass, assertExecutionResult, assertTaskBrief } from './contracts.js';
 import { buildContext, initProject } from './context.js';
 import { approveTask, completeTask, dispatchTask, getLedgerPath, retryTask } from './dispatch.js';
-import { readLedger } from './ledger.js';
+import { readGateFailures, readLedger } from './ledger.js';
 import { parseMarkdownFile } from './parser.js';
 import { validateRepo } from './validate.js';
 import {
@@ -558,6 +558,20 @@ async function main(): Promise<void> {
       });
       if (!values.sprint) throw new Error('watchdog retro requires --sprint <YY.MM.X>');
       const ledgerEvents = readLedger(getLedgerPath(rootDir));
+      const gateFailures = readGateFailures(rootDir, Date.now() - 7 * 86_400_000);
+      const failureCounts = new Map<string, number>();
+      for (const gf of gateFailures) {
+        for (const code of gf.failed_codes) {
+          const key = `${gf.responsible_role}:${code}`;
+          failureCounts.set(key, (failureCounts.get(key) ?? 0) + 1);
+        }
+      }
+      const retroHighlights =
+        failureCounts.size > 0
+          ? Array.from(failureCounts.entries()).map(
+              ([k, count]) => `Gate failure ${k} occurred ${count} time(s); review role checklist for preventive rule.`,
+            )
+          : ['Zero gate failures recorded in the past 7 days'];
       const res = generateSprintWikiArtifacts({
         rootDir,
         sprint: values.sprint,
@@ -571,7 +585,7 @@ async function main(): Promise<void> {
           blocked: ledgerEvents.filter((e) => e.status === 'blocked').length,
           timeouts: 0,
         },
-        retroHighlights: ['Generated via thienlabs watchdog retro'],
+        retroHighlights,
         dryRun: values['dry-run'],
       });
       console.log(JSON.stringify(res, null, 2));

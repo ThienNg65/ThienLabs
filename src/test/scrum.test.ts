@@ -293,6 +293,78 @@ describe('DoR and DoD validators', () => {
     assert.ok(codes.includes('DOD-5'));
     assert.ok(codes.includes('DOD-6'));
     assert.ok(codes.includes('DOD-7'));
+
+    const uncheckedWithQaEvidence = validateIssueDoD({
+      issueNumber: 42,
+      body: makeIssueBody({ qaStatus: 'PASS', checkedAc: false }),
+      labels: ['bug'],
+      pr: {
+        state: 'OPEN',
+        isDraft: false,
+        baseRefName: 'main',
+        mergeable: 'MERGEABLE',
+        headRefOid: HEAD_SHA,
+        body: 'Closes #42',
+      },
+      latestPlanApproved: {
+        schema_version: 1,
+        event_id: 'p1',
+        issue_number: 42,
+        sprint: '26.12.C',
+        role: 'dev-reviewer',
+        phase: 'plan_review',
+        result: 'plan_approved',
+        pr_number: null,
+        head_sha: null,
+        plan_hash: planHash,
+        retry_count: 0,
+        sync_target_role: null,
+        resume_status: null,
+        evidence: ['Plan checked'],
+        next_action: 'Implement',
+      },
+      latestCodeApproved: {
+        schema_version: 1,
+        event_id: 'c1',
+        issue_number: 42,
+        sprint: '26.12.C',
+        role: 'dev-reviewer',
+        phase: 'code_review',
+        result: 'code_approved',
+        pr_number: 388,
+        head_sha: HEAD_SHA,
+        plan_hash: planHash,
+        retry_count: 0,
+        sync_target_role: null,
+        resume_status: null,
+        evidence: ['Diff checked'],
+        next_action: 'QA',
+      },
+      latestQaPassed: {
+        schema_version: 1,
+        event_id: 'q1',
+        issue_number: 42,
+        sprint: '26.12.C',
+        role: 'qa-engineer',
+        phase: 'qa_verification',
+        result: 'qa_passed',
+        pr_number: 388,
+        head_sha: HEAD_SHA,
+        plan_hash: planHash,
+        retry_count: 0,
+        sync_target_role: null,
+        resume_status: null,
+        evidence: ['Verified AC-1 cleanly with Docker QA'],
+        next_action: 'Merge',
+      },
+      requiredChecks: [
+        { name: 'conventional-title', conclusion: 'SUCCESS' },
+        { name: 'checks', conclusion: 'SUCCESS' },
+        { name: 'remote-shell-integration', conclusion: 'SUCCESS' },
+      ],
+      commitMessages: ['fix: prevent infinite symlink traversal'],
+    });
+    assert.deepEqual(uncheckedWithQaEvidence, []);
   });
 });
 

@@ -31,6 +31,7 @@ import {
   getPrCommitMessages,
   listIssueComments,
   listProjectItems,
+  postIssueComment,
   removeIssueLabel,
   resolveProjectStatusOptions,
   squashMergePr,
@@ -42,6 +43,7 @@ import {
   countActiveWip,
   readIssueLease,
   reapExpiredLeases,
+  recordGateFailure,
   recordProcessedEvent,
   releaseIssueLease,
   resolveRuntimeDir,
@@ -359,7 +361,16 @@ export function handleScrumEvent(options: {
           releaseIssueLease(rootDir, payload.issue_number, activeLease.run_id);
         }
         if (plan.dispatchedRole === 'watchdog' && plan.toStatus === 'Ready to Merge') {
-          executeReadyToMerge({ rootDir, repo: payload.repo, issueNumber: payload.issue_number, config, runner });
+          executeReadyToMerge({
+            rootDir,
+            repo: payload.repo,
+            issueNumber: payload.issue_number,
+            sprint: latest.sprint,
+            config,
+            runner,
+            launcher,
+            autoRecover: true,
+          });
         } else if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
           const nextRetryCount =
             latest.result === 'plan_changes_requested' ||
@@ -513,6 +524,89 @@ export function reconcileProject(options: {
           from_status: 'Ready to Implement',
           reason: `WIP limit reached (${activeWip}/2); story remains queued in Ready to Implement`,
         });
+      }
+    } else if (item.status === 'Ready to Merge' && autoDispatch && !dryRun && item.repo) {
+      if (!readIssueLease(rootDir, item.issueNumber)) {
+        const mergeRes = executeReadyToMerge({
+          rootDir,
+          repo: item.repo,
+          issueNumber: item.issueNumber,
+          sprint: item.iteration ?? defaultSprint,
+          config,
+          runner,
+          launcher,
+          autoRecover: true,
+        });
+        actions.push({
+          action: mergeRes.merged ? 'auto_merged' : 'dod_blocked_diagnosed',
+          issue_number: item.issueNumber,
+          from_status: 'Ready to Merge',
+          to_status: mergeRes.merged ? 'Done' : undefined,
+          reason: mergeRes.reason,
+          validation_issues: mergeRes.validation_issues,
+        });
+      }
+    } else if (
+      (item.status === 'Plan Review' || item.status === 'Code Review' || item.status === 'Ready to Test') &&
+      autoDispatch &&
+      !dryRun &&
+      item.repo
+    ) {
+      if (!readIssueLease(rootDir, item.issueNumber)) {
+        const comments = listIssueComments(item.repo, item.issueNumber, runner);
+        const { latest } = parseLatestCheckpoints(comments);
+        const expectedResult =
+          item.status === 'Plan Review'
+            ? 'plan_approved'
+            : item.status === 'Code Review'
+              ? 'code_approved'
+              : 'qa_passed';
+        if (latest && latest.result === expectedResult) {
+          const plan = resolveCheckpointTransition(latest);
+          if (plan) {
+            transitionProjectItem({
+              config,
+              item,
+              fromStatus: item.status,
+              toStatus: plan.toStatus,
+              issueNumber: item.issueNumber,
+              runner,
+              dryRun: false,
+            });
+            if (plan.dispatchedRole === 'watchdog' && plan.toStatus === 'Ready to Merge') {
+              executeReadyToMerge({
+                rootDir,
+                repo: item.repo,
+                issueNumber: item.issueNumber,
+                sprint: latest.sprint,
+                config,
+                runner,
+                launcher,
+                autoRecover: true,
+              });
+            } else if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
+              dispatchScrumRoleSession({
+                rootDir,
+                repo: item.repo,
+                role: plan.dispatchedRole,
+                issueNumber: item.issueNumber,
+                sprint: latest.sprint,
+                headSha: latest.head_sha,
+                runner,
+                launcher,
+                nowMs,
+              });
+            }
+            actions.push({
+              action: 'recovered_stuck_phase',
+              issue_number: item.issueNumber,
+              from_status: item.status,
+              to_status: plan.toStatus,
+              dispatched_role: plan.dispatchedRole,
+              reason: `Reconciler recovered missed '${expectedResult}' transition`,
+            });
+          }
+        }
       }
     }
   }
@@ -765,40 +859,101 @@ export function dispatchScrumRoleSession(options: {
   }
 }
 
+function pickRecoveryRoleForDod(issues: ValidationIssue[]): ScrumRole {
+  if (issues.some((i) => i.code === 'DOD-4' || i.code === 'DOD-7')) {
+    return 'qa-engineer';
+  }
+  if (issues.some((i) => i.code === 'DOD-2' || i.code === 'DOD-3')) {
+    return 'dev-reviewer';
+  }
+  return 'dev-implementer';
+}
+
 export function executeReadyToMerge(options: {
   rootDir: string;
   repo: string;
   issueNumber: number;
+  sprint?: string;
   repoDir?: string;
   workspaceRoot?: string;
   config?: ProjectV2Config;
   runner?: GhRunner;
   git?: GitRunner;
+  launcher?: SessionLauncher;
+  autoRecover?: boolean;
   dryRun?: boolean;
 }): {
   merged: boolean;
   pr_number?: number;
   validation_issues: ValidationIssue[];
+  recovery_role?: ScrumRole;
   reason: string;
 } {
   const {
     rootDir,
     repo,
     issueNumber,
+    sprint = '26.12.C',
     repoDir = 'C:\\projects\\ferry',
     workspaceRoot = 'C:\\projects',
     config = FERRY_PROJECT_CONFIG,
     runner = defaultGhRunner,
     git = defaultGitRunner,
+    launcher,
+    autoRecover = false,
     dryRun = false,
   } = options;
 
   const validationIssues = validateIssueDoDFromGitHub({ repo, issueNumber, runner });
   if (validationIssues.length > 0) {
+    const failedCodes = validationIssues.map((i) => i.code);
+    const recoveryRole = pickRecoveryRoleForDod(validationIssues);
+    const summary = `DoD failed (${failedCodes.join(', ')})`;
+
+    if (!dryRun) {
+      recordGateFailure(rootDir, {
+        timestamp: new Date().toISOString(),
+        issue_number: issueNumber,
+        phase: 'ready_to_merge',
+        failed_codes: failedCodes,
+        responsible_role: recoveryRole,
+        summary,
+      });
+
+      const pr = findLinkedPr(repo, issueNumber, runner);
+      const diagKey = `gate-diag:${repo}#${issueNumber}:ReadyToMerge:${failedCodes.join(',')}:${pr?.headRefOid ?? 'none'}`;
+      if (recordProcessedEvent(rootDir, diagKey)) {
+        const lines = validationIssues.map((v) => `- **${v.code}:** ${v.message} (Fix: ${v.fixHint})`);
+        const body = [
+          `## Watchdog Gate Hold: \`Ready to Merge\` -> \`Done\``,
+          '',
+          `Autonomous merge for Issue #${issueNumber} is paused because the following Definition of Done checks failed:`,
+          ...lines,
+          '',
+          `**Autonomous Recovery:** ${autoRecover ? `Dispatching \`${recoveryRole}\` to resolve and re-submit.` : `Assigning recovery to \`${recoveryRole}\`.`}`,
+        ].join('\n');
+        postIssueComment(repo, issueNumber, body, runner);
+      }
+
+      if (autoRecover) {
+        dispatchScrumRoleSession({
+          rootDir,
+          repo,
+          role: recoveryRole,
+          issueNumber,
+          sprint,
+          headSha: pr?.headRefOid ?? null,
+          runner,
+          launcher,
+        });
+      }
+    }
+
     return {
       merged: false,
       validation_issues: validationIssues,
-      reason: `DoD failed (${validationIssues.map((i) => i.code).join(', ')})`,
+      recovery_role: recoveryRole,
+      reason: summary,
     };
   }
 
@@ -826,6 +981,12 @@ export function executeReadyToMerge(options: {
         dryRun: false,
       });
     }
+    postIssueComment(
+      repo,
+      issueNumber,
+      `## Watchdog Merged: PR #${pr.number}\n\nAll DoD checks (\`DOD-1..7\`) passed at \`${pr.headRefOid}\`. Squash-merged to \`main\`, cleaned up local worktrees, and moved Project #3 Status to \`Done\`.`,
+      runner,
+    );
     removeIssueWorktree({ repoDir, workspaceRoot, issueNumber, kind: 'impl', git });
     removeIssueWorktree({ repoDir, workspaceRoot, issueNumber, kind: 'qa', git });
     const doneDir = path.join(resolveRuntimeDir(rootDir), 'done-issues');

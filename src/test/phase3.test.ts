@@ -9,7 +9,7 @@ import {
   prepareScrumDispatch,
 } from '../dispatch.js';
 import type { GhRunner } from '../github.js';
-import { readIssueLease, releaseIssueLease } from '../ledger.js';
+import { readGateFailures, readIssueLease, releaseIssueLease } from '../ledger.js';
 import { computePlanHash } from '../parser.js';
 import { validateRepo } from '../validate.js';
 import {
@@ -18,6 +18,7 @@ import {
   ensureIssueWorktree,
   executeReadyToMerge,
   generateSprintWikiArtifacts,
+  reconcileProject,
   removeIssueWorktree,
 } from '../watchdog.js';
 
@@ -278,6 +279,101 @@ ${planText}
       assert.ok(fs.existsSync(out.retroPath));
       const val = validateRepo(tmp);
       assert.deepEqual(val.errors, []);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('records gate failures, posts deduplicated diagnostic comments, and recovers stuck phases', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-p3-heal-'));
+    try {
+      fs.cpSync(path.join(process.cwd(), 'organization'), path.join(tmp, 'organization'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'agents'), path.join(tmp, 'agents'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'projects', 'ferry'), path.join(tmp, 'projects', 'ferry'), { recursive: true });
+
+      const postedComments: string[] = [];
+      const runner: GhRunner = {
+        exec(args: string[]): string {
+          const cmd = args.slice(0, 2).join(' ');
+          if (cmd === 'issue view') {
+            return JSON.stringify({
+              number: 42,
+              title: 'Fix',
+              body: '<!-- thienlabs-section:ac:start -->\n- [ ] **AC-1:** Test\n<!-- thienlabs-section:ac:end -->',
+              state: 'OPEN',
+              labels: ['bug'],
+              updatedAt: '',
+            });
+          }
+          if (cmd === 'issue comment') {
+            const bIdx = args.indexOf('--body');
+            if (bIdx >= 0 && args[bIdx + 1]) postedComments.push(args[bIdx + 1]!);
+            return '';
+          }
+          if (args[0] === 'api' && args[1]?.includes('/comments')) {
+            return JSON.stringify([
+              {
+                id: 1,
+                user: { login: 'ThienNg65' },
+                created_at: '',
+                body: `<!-- thienlabs-checkpoint:v1 -->\n\`\`\`yaml\nschema_version: 1\nevent_id: "e1"\nissue_number: 42\nsprint: "26.12.C"\nrole: "dev-reviewer"\nphase: "code_review"\nresult: "code_approved"\npr_number: 388\nhead_sha: "${HEAD_SHA}"\nplan_hash: null\nretry_count: 0\nsync_target_role: null\nresume_status: null\nevidence:\n  - "ok"\nnext_action: "qa"\n\`\`\``,
+              },
+            ]);
+          }
+          if (cmd === 'pr list') {
+            return JSON.stringify([
+              { number: 388, state: 'OPEN', isDraft: false, baseRefName: 'main', mergeable: 'MERGEABLE', headRefOid: HEAD_SHA, body: 'Closes #42', title: 'fix: loop' },
+            ]);
+          }
+          if (cmd === 'pr checks') {
+            return JSON.stringify([{ name: 'checks', state: 'FAILURE' }]);
+          }
+          if (cmd === 'pr view') {
+            return JSON.stringify({ commits: [{ messageHeadline: 'fix: loop', messageBody: '' }] });
+          }
+          if (cmd === 'project item-list') {
+            return JSON.stringify({
+              items: [{ id: 'i42', status: 'Code Review', iteration: { title: '26.12.C' }, content: { number: 42, repository: 'ThienNg65/ferry' } }],
+            });
+          }
+          if (cmd === 'project field-list') {
+            return JSON.stringify({
+              fields: [{ id: 'PVTSSF_lAHOBrF1Mc4BrS04zhpmMI0', name: 'Status', options: [{ id: 'opt-rtt', name: 'Ready to Test' }] }],
+            });
+          }
+          return '{}';
+        },
+      };
+
+      const launcher = new DryRunLauncher();
+      const firstFail = executeReadyToMerge({
+        rootDir: tmp,
+        repo: 'ThienNg65/ferry',
+        issueNumber: 42,
+        runner,
+        launcher,
+        autoRecover: true,
+      });
+      assert.equal(firstFail.merged, false);
+      assert.equal(postedComments.length, 1);
+      assert.ok(postedComments[0]?.includes('Watchdog Gate Hold'));
+      assert.equal(launcher.launched.length, 1);
+      assert.equal(launcher.launched[0]?.role, 'qa-engineer');
+      assert.equal(readGateFailures(tmp).length, 1);
+
+      releaseIssueLease(tmp, 42, launcher.launched[0]?.run_id ?? '');
+      executeReadyToMerge({
+        rootDir: tmp,
+        repo: 'ThienNg65/ferry',
+        issueNumber: 42,
+        runner,
+        launcher,
+        autoRecover: false,
+      });
+      assert.equal(postedComments.length, 1);
+
+      const rec = reconcileProject({ rootDir: tmp, runner, launcher, autoDispatch: true });
+      assert.ok(rec.actions.some((a) => a.action === 'recovered_stuck_phase' && a.to_status === 'Ready to Test'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

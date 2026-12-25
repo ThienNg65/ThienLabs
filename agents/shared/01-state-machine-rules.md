@@ -53,3 +53,9 @@ updated_at: "2026-12-21"
 - **Done-Story Archive:** When `executeReadyToMerge` completes a story, Watchdog writes `runtime/done-issues/issue-<N>.json`. On the next 5-minute tick, `drain-dispatch-queue.mjs` immediately archives all `RUN_STATE_IDLE` `ferry-scrum` sessions tagged `issue-<N>`.
 - **Idle Session Archive:** Unarchived `RUN_STATE_IDLE` `ferry-scrum` sessions older than `THIENLABS_ARCHIVE_IDLE_HOURS` (default `2` hours) are automatically archived.
 - **Archived Pruning:** Archived `RUN_STATE_IDLE` `ferry-scrum` sessions older than `THIENLABS_DELETE_ARCHIVED_DAYS` (default `7` days) are permanently deleted (`DeleteConversation`). Active (`RUN_STATE_RUNNING`) sessions are never touched.
+
+## Self-Healing Gate Diagnostics & Learning Loop
+
+- **Clear Gate Hold Explanations:** Whenever `Ready to Merge` fails a `DOD-1..7` check, Watchdog records the failure in `runtime/gate-failures.jsonl`, posts a deduplicated diagnostic comment on the GitHub Issue explaining the exact failing check codes and fix hints, and auto-dispatches the responsible role (`qa-engineer` for `DOD-4`/`DOD-7`, `dev-reviewer` for `DOD-2`/`DOD-3`, `dev-implementer` for `DOD-1`/`DOD-5`/`DOD-6`).
+- **Stuck-Phase Reconcile Recovery:** On every 5-minute cron tick, `watchdog reconcile` detects issues in `Plan Review`, `Code Review`, `Ready to Test`, or `Ready to Merge` whose latest checkpoint already authorizes advancement (e.g., missed webhook during sleep) and automatically advances and dispatches the next role.
+- **Weekly Retro Learning Loop:** `watchdog retro` aggregates `runtime/gate-failures.jsonl` into the weekly `<SPRINT>-retro.md` so recurring gate failures become permanent updates to `agents/roles/*.md` checklists.

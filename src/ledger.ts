@@ -6,6 +6,7 @@ import type {
   FailureClass,
   IssueLease,
   ProjectStatus,
+  ScrumRole,
   TaskBrief,
 } from './contracts.js';
 import { WIP_COUNTED_STATUSES } from './contracts.js';
@@ -630,4 +631,47 @@ export function recordProcessedEvent(
     fs.writeFileSync(filePath, serialized, 'utf8');
     return true;
   });
+}
+
+export interface GateFailureRecord {
+  timestamp: string;
+  issue_number: number;
+  phase: string;
+  failed_codes: string[];
+  responsible_role: ScrumRole;
+  summary: string;
+}
+
+function getGateFailuresPath(rootDir: string): string {
+  return path.join(resolveRuntimeDir(rootDir), 'gate-failures.jsonl');
+}
+
+export function recordGateFailure(rootDir: string, record: GateFailureRecord): void {
+  const filePath = getGateFailuresPath(rootDir);
+  const ledgerLockTarget = path.join(resolveRuntimeDir(rootDir), 'ledger.jsonl');
+  withLedgerLock(ledgerLockTarget, () => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.appendFileSync(filePath, JSON.stringify(record) + '\n', 'utf8');
+  });
+}
+
+export function readGateFailures(rootDir: string, sinceMs?: number): GateFailureRecord[] {
+  const filePath = getGateFailuresPath(rootDir);
+  if (!fs.existsSync(filePath)) return [];
+  const results: GateFailureRecord[] = [];
+  for (const line of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const rec = JSON.parse(trimmed) as GateFailureRecord;
+      if (sinceMs !== undefined) {
+        const ts = Date.parse(rec.timestamp);
+        if (!Number.isFinite(ts) || ts < sinceMs) continue;
+      }
+      results.push(rec);
+    } catch {
+      continue;
+    }
+  }
+  return results;
 }

@@ -585,14 +585,21 @@ export function validateIssueDoD(input: IssueDoDInput): ValidationIssue[] {
 
   const acText = sections.ac ?? '';
   const uncheckedAc = /-\s+\[\s\]\s+\*\*AC-\d+:/i.test(acText);
+  const qaVerifiedAc = Boolean(
+    headSha &&
+      input.latestQaPassed &&
+      input.latestQaPassed.result === 'qa_passed' &&
+      input.latestQaPassed.head_sha === headSha &&
+      input.latestQaPassed.evidence.some((e) => /\bAC-\d+\b/i.test(e)),
+  );
   const blockedLabels = input.labels.filter((l) => l === 'team-sync' || l === 'needs-customer');
-  if (uncheckedAc || blockedLabels.length > 0) {
+  if ((uncheckedAc && !qaVerifiedAc) || blockedLabels.length > 0) {
     issues.push({
       code: 'DOD-7',
       file,
       rule: 'agents/shared/02-issue-ledger-protocol.md',
-      message: 'unchecked AC items or open team-sync/needs-customer labels remain',
-      fixHint: 'Verify all AC checkboxes and remove team-sync/needs-customer labels.',
+      message: 'unchecked AC items without qa_passed AC evidence or open team-sync/needs-customer labels remain',
+      fixHint: 'Verify all AC-* items in QA evidence or checkboxes, and remove team-sync/needs-customer labels.',
     });
   }
 

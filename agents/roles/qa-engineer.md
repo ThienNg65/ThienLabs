@@ -42,7 +42,7 @@ updated_at: "2026-12-21"
 ## Actions
 - Populate `<!-- thienlabs-section:qa:start -->` ... `<!-- thienlabs-section:qa:end -->` with test cases covering all 5 mandatory use-case categories.
 - Confirm `qa-docker` mutex is held, verify/start `ferry-test-sftp` on `127.0.0.1:2299`, and run `npm run typecheck`, `npm run build`, `FERRY_REQUIRE_SSH_INTEGRATION=1 npm test`, `npm run smoke:sidecar`, and story-specific live/UI checks inside the QA worktree.
-- Update `QA Test Cases` table statuses (`PASS` or `FAIL`) and clean `/config/ferry-test/*`.
+- Update `QA Test Cases` table statuses (`PASS` or `FAIL`), check off verified `- [x] **AC-N:**` checkboxes in the Issue Body when emitting `qa_passed`, and clean `/config/ferry-test/*`.
 - If blocked by missing testability hooks or contradictory AC not caused by the PR diff, emit `blocked` with `sync_target_role`.
 
 ## Outputs
