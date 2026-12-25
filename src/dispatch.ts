@@ -598,6 +598,7 @@ export class CliExecLauncher implements SessionLauncher {
       encoding: 'utf8',
       timeout: envelope.ttl_minutes * 60_000,
       cwd: envelope.worktree_path ?? this.rootDir,
+      windowsHide: true,
     });
     const logOutput = [
       `run_id=${envelope.run_id}`,

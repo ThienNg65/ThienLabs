@@ -118,6 +118,7 @@ if (!dryRun) {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 90_000,
+          windowsHide: true,
         });
         reconcileSummary = JSON.parse(rawOut);
       } catch (err) {
@@ -195,5 +196,17 @@ for (const file of files) {
 }
 
 const swept = await sweepScrumConversations();
+const summary = {
+  timestamp: new Date().toISOString(),
+  reconcile: reconcileSummary,
+  drained: items.length,
+  items,
+  swept,
+};
+if (!dryRun) {
+  const summaryPath = path.join(rootDir, 'runtime', 'last-drainer.json');
+  fs.mkdirSync(path.dirname(summaryPath), { recursive: true });
+  fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2), 'utf8');
+}
 
-console.log(JSON.stringify({ reconcile: reconcileSummary, drained: items.length, items, swept }, null, 2));
+console.log(JSON.stringify(summary, null, 2));

@@ -1005,6 +1005,7 @@ export const defaultGitRunner: GitRunner = {
     return execFileSync('git', args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     });
   },
 };
