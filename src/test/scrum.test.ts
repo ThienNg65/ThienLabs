@@ -261,6 +261,8 @@ describe('DoR and DoD validators', () => {
         { name: 'conventional-title', conclusion: 'SUCCESS' },
         { name: 'checks', conclusion: 'SUCCESS' },
         { name: 'remote-shell-integration', conclusion: 'SUCCESS' },
+        { name: 'verify', conclusion: 'SKIPPED' },
+        { name: 'CodeRabbit', conclusion: 'SKIPPED' },
       ],
       commitMessages: ['fix: prevent infinite symlink traversal'],
     });

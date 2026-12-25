@@ -503,6 +503,8 @@ async function main(): Promise<void> {
           issue: { type: 'string' },
           sprint: { type: 'string' },
           repo: { type: 'string', default: 'ThienNg65/ferry' },
+          'head-sha': { type: 'string' },
+          worktree: { type: 'string' },
           'dry-run': { type: 'boolean', default: false },
         },
       });
@@ -517,6 +519,8 @@ async function main(): Promise<void> {
         role: values.role as ScrumRole,
         issueNumber,
         sprint: values.sprint,
+        headSha: values['head-sha'] ?? null,
+        worktreePath: values.worktree ?? null,
         dryRun: values['dry-run'],
       });
       console.log(JSON.stringify(res, null, 2));

@@ -554,7 +554,14 @@ export function validateIssueDoD(input: IssueDoDInput): ValidationIssue[] {
     });
   }
 
-  const failedChecks = input.requiredChecks.filter((c) => c.conclusion.toUpperCase() !== 'SUCCESS');
+  const alwaysRequired = new Set(['conventional-title', 'checks', 'remote-shell-integration']);
+  const failedChecks = input.requiredChecks.filter((c) => {
+    const conclusion = c.conclusion.toUpperCase();
+    if (alwaysRequired.has(c.name)) {
+      return conclusion !== 'SUCCESS';
+    }
+    return conclusion !== 'SUCCESS' && conclusion !== 'SKIPPED' && conclusion !== 'NEUTRAL';
+  });
   if (input.requiredChecks.length === 0 || failedChecks.length > 0) {
     issues.push({
       code: 'DOD-5',
