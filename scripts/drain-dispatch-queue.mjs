@@ -39,18 +39,6 @@ async function callConversationService(method, bodyObj) {
   return res.json();
 }
 
-async function archiveSelfIfEmpty() {
-  if (dryRun || !selfConversationId) return;
-  try {
-    await callConversationService('UpdateConversation', {
-      conversationId: selfConversationId,
-      annotations: { archived: true },
-    });
-  } catch {
-    // best-effort archive
-  }
-}
-
 async function sweepScrumConversations() {
   const archived = [];
   const deleted = [];
@@ -176,8 +164,5 @@ for (const file of files) {
 }
 
 const swept = await sweepScrumConversations();
-if (files.length === 0) {
-  await archiveSelfIfEmpty();
-}
 
 console.log(JSON.stringify({ drained: items.length, items, swept }, null, 2));
