@@ -656,7 +656,7 @@ ${planText}
     }
   });
 
-  it('replenishes empty sprint with top 5 open issues via PO and skips when 5 are already in flight', () => {
+  it('replenishes empty sprint with top 2 open issues via PO and skips when 2 are already in flight', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-p3-po-replenish-'));
     try {
       fs.cpSync(path.join(process.cwd(), 'organization'), path.join(tmp, 'organization'), { recursive: true });
@@ -720,18 +720,18 @@ ${planText}
 
       const rec = reconcileProject({ rootDir: tmp, runner, launcher, autoDispatch: true });
       const poActions = rec.actions.filter((a) => a.action === 'dispatch_po_replenish');
-      assert.equal(poActions.length, 5);
+      assert.equal(poActions.length, 2);
       assert.deepEqual(
         poActions.map((a) => a.issue_number),
-        [490, 525, 500, 495, 492],
+        [490, 525],
       );
-      assert.equal(addedItems.length, 5);
-      assert.equal(launcher.launched.length, 5);
+      assert.equal(addedItems.length, 2);
+      assert.equal(launcher.launched.length, 2);
       assert.ok(launcher.launched.every((l) => l.role === 'po'));
 
       const recSecond = reconcileProject({ rootDir: tmp, runner, launcher, autoDispatch: true });
       assert.equal(recSecond.actions.filter((a) => a.action === 'dispatch_po_replenish').length, 0);
-      assert.equal(launcher.launched.length, 5);
+      assert.equal(launcher.launched.length, 2);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -1097,7 +1097,7 @@ export function reconcileProject(options: {
     nowMs = Date.now(),
     defaultSprint = computeCurrentSprintId(nowMs),
     targetRepo = 'ThienNg65/ferry',
-    poReplenishTarget = 5,
+    poReplenishTarget = 2,
     isPidAlive,
     liveConversations,
     repoDir = 'C:\\projects\\ferry',
