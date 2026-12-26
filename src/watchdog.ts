@@ -1097,7 +1097,7 @@ export function reconcileProject(options: {
     nowMs = Date.now(),
     defaultSprint = computeCurrentSprintId(nowMs),
     targetRepo = 'ThienNg65/ferry',
-    poReplenishTarget = 2,
+    poReplenishTarget = 5,
     isPidAlive,
     liveConversations,
     repoDir = 'C:\\projects\\ferry',
@@ -2116,6 +2116,7 @@ export function reconcileProject(options: {
     if (item.status === 'Blocked') {
       const issue = getIssue(repo, item.issueNumber, runner);
       if (issue.labels.includes('needs-customer') && !issue.labels.includes('team-sync')) {
+        inFlightIssues.delete(item.issueNumber);
         continue;
       }
       if (
@@ -2221,7 +2222,7 @@ export function reconcileProject(options: {
     if (needed > 0) {
       let openIssues: GitHubIssue[] = [];
       try {
-        openIssues = listOpenIssues(targetRepo, 50, runner);
+        openIssues = listOpenIssues(targetRepo, 100, runner);
       } catch {
         openIssues = [];
       }

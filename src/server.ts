@@ -213,76 +213,67 @@ export async function createControlPlaneServer(
       return tickExecutor(type);
     }
     return new Promise((resolve, reject) => {
-      if (!worker) {
-        const workerUrl = new URL('./controller-worker.js', import.meta.url);
-        worker = new Worker(workerUrl);
-        worker.on('error', (err) => {
-          const rejectFn = activeReject;
-          activeReject = null;
-          if (activeTimeout) {
-            clearTimeout(activeTimeout);
-            activeTimeout = null;
-          }
-          worker = null;
-          if (rejectFn) rejectFn(err);
-        });
-        worker.on('exit', (code) => {
-          const rejectFn = activeReject;
-          activeReject = null;
-          if (activeTimeout) {
-            clearTimeout(activeTimeout);
-            activeTimeout = null;
-          }
-          worker = null;
-          if (rejectFn && code !== 0) {
-            rejectFn(new Error(`Controller worker exited with code ${code}`));
-          }
-        });
-      }
+      const workerUrl = new URL('./controller-worker.js', import.meta.url);
+      const currentWorker = new Worker(workerUrl);
+      worker = currentWorker;
+      let settled = false;
 
-      const id = ++workerReqId;
-      const onMessage = (msg: {
-        id: number;
-        ok: boolean;
-        result?: unknown;
-        error?: { message: string; stack?: string };
-      }): void => {
-        if (msg.id !== id) return;
-        worker?.off('message', onMessage);
+      const finish = (err: Error | null, value?: unknown): void => {
+        if (settled) return;
+        settled = true;
         activeReject = null;
         if (activeTimeout) {
           clearTimeout(activeTimeout);
           activeTimeout = null;
         }
-        if (msg.ok) {
-          resolve(msg.result);
-        } else {
-          reject(new Error(msg.error?.message || 'Worker tick failed'));
+        if (worker === currentWorker) {
+          worker = null;
         }
+        void currentWorker.terminate().catch(() => undefined);
+        if (err) reject(err);
+        else resolve(value);
       };
 
-      activeReject = (err: Error) => {
-        worker?.off('message', onMessage);
-        reject(err);
-      };
+      activeReject = (err: Error) => finish(err);
+
+      currentWorker.on('error', (err) => {
+        finish(err);
+      });
+      currentWorker.on('exit', (code) => {
+        if (!settled && code !== 0) {
+          finish(new Error(`Controller worker exited with code ${code}`));
+        }
+      });
+
+      const id = ++workerReqId;
+      currentWorker.on(
+        'message',
+        (msg: {
+          id: number;
+          ok: boolean;
+          result?: unknown;
+          error?: { message: string; stack?: string };
+        }) => {
+          if (msg.id !== id) return;
+          if (msg.ok) {
+            finish(null, msg.result);
+          } else {
+            finish(new Error(msg.error?.message || 'Worker tick failed'));
+          }
+        },
+      );
 
       activeTimeout = setTimeout(() => {
-        activeTimeout = null;
-        const rejectFn = activeReject;
-        activeReject = null;
         const lockPath = path.join(resolveRuntimeDir(rootDir), 'locks', 'controller.lock.json');
         try {
           if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
         } catch {
           // ignore
         }
-        void cleanupWorker().then(() => {
-          if (rejectFn) rejectFn(new Error(`Controller tick timed out after ${tickTimeoutMs}ms`));
-        });
+        finish(new Error(`Controller tick timed out after ${tickTimeoutMs}ms`));
       }, tickTimeoutMs);
 
-      worker.on('message', onMessage);
-      worker.postMessage({
+      currentWorker.postMessage({
         id,
         type,
         rootDir,
