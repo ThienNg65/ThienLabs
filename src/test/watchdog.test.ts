@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { computeCurrentSprintId } from '../contracts.js';
 import type { GhRunner } from '../github.js';
-import { acquireIssueLease } from '../ledger.js';
+import { acquireIssueLease, acquireQaDockerMutex, collectLocalTranscriptMetrics, readIssueLease, reapStaleLeases } from '../ledger.js';
 import { computePlanHash } from '../parser.js';
 import {
   type ScrumEventPayload,
@@ -357,5 +358,183 @@ ${planText}
 
     assert.deepEqual(validateIssueDoRFromGitHub({ repo: 'ThienNg65/ferry', issueNumber: 42, runner }), []);
     assert.deepEqual(validateIssueDoDFromGitHub({ repo: 'ThienNg65/ferry', issueNumber: 42, runner }), []);
+  });
+
+  it('computes dynamic Sprint IDs across month boundaries and Monday indices A..E', () => {
+    assert.equal(computeCurrentSprintId(Date.parse('2026-12-26T03:00:00.000Z')), '26.12.C');
+    assert.equal(computeCurrentSprintId(Date.parse('2026-12-28T03:00:00.000Z')), '26.12.D');
+    assert.equal(computeCurrentSprintId(Date.parse('2026-11-30T03:00:00.000Z')), '26.11.E');
+    assert.equal(computeCurrentSprintId(Date.parse('2026-12-07T03:00:00.000Z')), '26.12.A');
+  });
+
+  it('parses real Antigravity PLANNER_RESPONSE transcript tokens and tool calls', () => {
+    const brainTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-brain-real-'));
+    const prevBrain = process.env.THIENLABS_BRAIN_ROOT;
+    try {
+      process.env.THIENLABS_BRAIN_ROOT = brainTmp;
+      const convId = 'conv-real-1';
+      const logsDir = path.join(brainTmp, convId, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({ type: 'USER_INPUT', content: 'hi' }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            input_tokens: 1000,
+            output_tokens: 250,
+            tool_calls: [{ name: 'read_file' }, { name: 'run_command' }],
+          }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            input_tokens: 500,
+            output_tokens: 150,
+            tool_calls: [{ name: 'edit_file' }],
+          }),
+        ].join('\n'),
+        'utf8',
+      );
+      const metrics = collectLocalTranscriptMetrics(convId);
+      assert.equal(metrics.toolCalls, 3);
+      assert.equal(metrics.estTokens, 1900);
+    } finally {
+      if (prevBrain === undefined) delete process.env.THIENLABS_BRAIN_ROOT;
+      else process.env.THIENLABS_BRAIN_ROOT = prevBrain;
+      fs.rmSync(brainTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('reaps idle conversations via liveConversations after grace period while preserving running ones', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-live-reap-'));
+    try {
+      const now = Date.parse('2026-12-26T04:00:00.000Z');
+      acquireIssueLease(tmp, {
+        issue_number: 11,
+        role: 'dev-implementer',
+        run_id: 'r-idle',
+        pid: process.pid,
+        conversation_id: 'conv-idle',
+        acquired_at: new Date(now - 120_000).toISOString(),
+        lease_expires_at: new Date(now + 1_800_000).toISOString(),
+        head_sha: null,
+      });
+      acquireIssueLease(tmp, {
+        issue_number: 12,
+        role: 'dev-implementer',
+        run_id: 'r-run',
+        pid: process.pid,
+        conversation_id: 'conv-run',
+        acquired_at: new Date(now - 120_000).toISOString(),
+        lease_expires_at: new Date(now + 1_800_000).toISOString(),
+        head_sha: null,
+      });
+
+      const reaped = reapStaleLeases(tmp, {
+        nowMs: now,
+        liveConversations: {
+          'conv-idle': { runState: 'RUN_STATE_IDLE', exists: true },
+          'conv-run': { runState: 'RUN_STATE_RUNNING', exists: true },
+        },
+      });
+      assert.equal(reaped.length, 1);
+      assert.equal(reaped[0]?.issue_number, 11);
+      assert.equal(readIssueLease(tmp, 11), null);
+      assert.ok(readIssueLease(tmp, 12));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces deterministic retry cap even when LLM self-reports retry_count 0 and runs Team Sync', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-sync-'));
+    try {
+      const addedLabels: string[] = [];
+      const removedLabels: string[] = [];
+      const mutations: string[] = [];
+
+      const capRunner = makeMockRunner({
+        items: [{ id: 'item-42', status: 'Code Review', number: 42 }],
+        comments: [
+          makeCheckpointBody({ role: 'dev-reviewer', phase: 'code_review', result: 'code_changes_requested', retryCount: 0 }),
+          makeCheckpointBody({ role: 'dev-reviewer', phase: 'code_review', result: 'code_changes_requested', retryCount: 0 }),
+        ],
+        mutations,
+        addedLabels,
+      });
+
+      const blockedRes = handleScrumEvent({
+        rootDir: tmp,
+        runner: capRunner,
+        payload: {
+          event_version: 1,
+          event_type: 'issue_comment.created',
+          repo: 'ThienNg65/ferry',
+          issue_number: 42,
+          pr_number: 388,
+          head_sha: HEAD_SHA,
+          entity_id: 'c-cap',
+          actor: 'ThienNg65',
+          occurred_at: '2026-12-26T00:00:00.000Z',
+        },
+      });
+      assert.equal(blockedRes.to_status, 'Blocked');
+      assert.ok(addedLabels.includes('team-sync'));
+
+      const sync1 = handleScrumEvent({
+        rootDir: tmp,
+        runner: makeMockRunner({
+          items: [{ id: 'item-42', status: 'Blocked', number: 42 }],
+          comments: [
+            makeCheckpointBody({ role: 'dev-implementer', phase: 'implementation', result: 'blocked', syncTarget: 'po', headSha: null }),
+            makeCheckpointBody({ role: 'po', phase: 'team_sync', result: 'sync_response', headSha: null }),
+          ],
+          mutations,
+        }),
+        payload: {
+          event_version: 1,
+          event_type: 'issue_comment.created',
+          repo: 'ThienNg65/ferry',
+          issue_number: 42,
+          pr_number: null,
+          head_sha: null,
+          entity_id: 'c-sync-1',
+          actor: 'ThienNg65',
+          occurred_at: '2026-12-26T00:01:00.000Z',
+        },
+      });
+      assert.equal(sync1.to_status, 'Blocked');
+      assert.equal(sync1.dispatched_role, 'dev-implementer');
+
+      const sync2 = handleScrumEvent({
+        rootDir: tmp,
+        runner: makeMockRunner({
+          items: [{ id: 'item-42', status: 'Blocked', number: 42 }],
+          comments: [
+            makeCheckpointBody({ role: 'dev-implementer', phase: 'implementation', result: 'blocked', syncTarget: 'po', headSha: null }),
+            makeCheckpointBody({ role: 'po', phase: 'team_sync', result: 'sync_response', headSha: null }),
+            makeCheckpointBody({ role: 'dev-implementer', phase: 'team_sync', result: 'sync_response', headSha: null }),
+          ],
+          mutations,
+          addedLabels,
+          removedLabels,
+        }),
+        payload: {
+          event_version: 1,
+          event_type: 'issue_comment.created',
+          repo: 'ThienNg65/ferry',
+          issue_number: 42,
+          pr_number: null,
+          head_sha: null,
+          entity_id: 'c-sync-2',
+          actor: 'ThienNg65',
+          occurred_at: '2026-12-26T00:02:00.000Z',
+        },
+      });
+      assert.equal(sync2.to_status, 'Backlog');
+      assert.ok(removedLabels.includes('team-sync'));
+      assert.ok(addedLabels.includes('sprint-carryover'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

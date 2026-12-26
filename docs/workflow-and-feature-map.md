@@ -91,7 +91,8 @@ stateDiagram-v2
     PlanReview --> Planning : "Reviewer requests changes (plan_retries < 2)"
     PlanReview --> Blocked : "plan_retries >= 2"
 
-    ReadyToImplement --> InProgress : "Watchdog WIP < 2 + worktree created"
+    ReadyToImplement --> InProgress : "Watchdog WIP < 2 + worktree created + session queued"
+    InProgress --> InProgress : "CI pending (wait) or CI failed (re-dispatch Implementer)"
     InProgress --> CodeReview : "Implementer opens/updates PR + CI green"
     CodeReview --> ReadyToTest : "Reviewer approves PR (head_sha pinned)"
     CodeReview --> InProgress : "Reviewer requests changes (review_retries < 2)"
@@ -100,9 +101,12 @@ stateDiagram-v2
     ReadyToTest --> ReadyToMerge : "QA PASS on exact head_sha + CI green"
     ReadyToTest --> InProgress : "QA FAIL with repro (qa_retries < 2)"
     ReadyToTest --> Blocked : "qa_retries >= 2 or testability blocker"
+    ReadyToTest --> CodeReview : "New PR commit invalidates code_approved SHA"
 
     ReadyToMerge --> Done : "Watchdog DoD pass + squash merge + cleanup"
-    ReadyToMerge --> InProgress : "Merge conflict or new commit invalidates SHA"
+    ReadyToMerge --> ReadyToMerge : "CI pending on DOD-5 (wait without rework)"
+    ReadyToMerge --> CodeReview : "New PR commit invalidates verified SHA"
+    ReadyToMerge --> InProgress : "Merge conflict or non-pending CI failure"
 
     Planning --> Blocked : "Ambiguous AC or architecture conflict"
     InProgress --> Blocked : "Unresolvable impl blocker"
@@ -110,6 +114,7 @@ stateDiagram-v2
     Blocked --> Planning : "Team Sync resolved (replan)"
     Blocked --> InProgress : "Team Sync resolved (impl fix)"
     Blocked --> ReadyToTest : "Team Sync resolved (QA unblocked)"
-    Blocked --> Backlog : "Team Sync exhausted (2 exchanges) -> Defer to next sprint"
+    Blocked --> Blocked : "Team Sync exchange 1/2 (sync_response)"
+    Blocked --> Backlog : "Team Sync exhausted (2 exchanges) or sync_unresolved -> Defer"
     Done --> [*]
 ```

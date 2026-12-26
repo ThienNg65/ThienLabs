@@ -1,8 +1,7 @@
 name: ThienLabs Agent Event Bridge
 
 on:
-  repository_dispatch:
-    types: [ferry-scrum-event]
+  workflow_dispatch:
 
 permissions:
   contents: read

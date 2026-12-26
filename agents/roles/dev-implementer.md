@@ -44,6 +44,7 @@ updated_at: "2026-12-21"
 - Add or update unit/integration tests covering the plan and review/QA findings.
 - Run `npm run typecheck`, `npm test`, and `npm run build` locally and record observed outputs.
 - Commit with Conventional Commits (zero AI attribution trailers), push branch (`--force-with-lease` on rebases), and open/update a non-draft PR against `main` with `Closes #<N>` in the body.
+  - Before running `gh pr create`, always check `gh pr list --repo ThienNg65/ferry --state open --json number,headRefName,body` for an existing open PR linked to `#<N>` or matching `scrum/issue-<N>-*`; if one exists, push commits to that branch instead of opening a duplicate PR.
 
 ## Outputs
 - Pushed branch and non-draft PR targeting `main`.

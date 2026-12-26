@@ -54,6 +54,7 @@ export interface GitHubPr {
   baseRefName: string;
   mergeable: string;
   headRefOid: string;
+  headRefName?: string;
   body: string;
   title: string;
 }
@@ -170,14 +171,16 @@ export function findLinkedPr(
     '--state',
     'open',
     '--json',
-    'number,state,isDraft,baseRefName,mergeable,headRefOid,body,title',
+    'number,state,isDraft,baseRefName,mergeable,headRefOid,headRefName,body,title',
     '--limit',
     '50',
   ]);
-  const closesRegex = new RegExp(`Closes\\s+#${issueNumber}\\b`, 'i');
+  const closesRegex = new RegExp(`(?:Closes|Fixes|Resolves)\\s+#${issueNumber}\\b`, 'i');
+  const branchPrefix = `scrum/issue-${issueNumber}-`;
   for (const pr of parseJsonArray(raw)) {
     const body = String(pr.body ?? '');
-    if (!closesRegex.test(body)) continue;
+    const headRefName = String(pr.headRefName ?? '');
+    if (!closesRegex.test(body) && !headRefName.startsWith(branchPrefix)) continue;
     return {
       number: Number(pr.number ?? 0),
       state: String(pr.state ?? ''),
@@ -185,11 +188,56 @@ export function findLinkedPr(
       baseRefName: String(pr.baseRefName ?? ''),
       mergeable: String(pr.mergeable ?? 'UNKNOWN'),
       headRefOid: String(pr.headRefOid ?? ''),
+      headRefName: headRefName || undefined,
       body,
       title: String(pr.title ?? ''),
     };
   }
   return null;
+}
+
+export function classifyPrChecks(
+  checks: Array<{ name: string; conclusion: string }>,
+): {
+  status: 'success' | 'pending' | 'failed' | 'none';
+  failedNames: string[];
+  pendingNames: string[];
+} {
+  if (checks.length === 0) {
+    return { status: 'none', failedNames: [], pendingNames: [] };
+  }
+  const alwaysRequired = new Set(['conventional-title', 'checks', 'remote-shell-integration']);
+  const pendingStates = new Set([
+    'PENDING',
+    'QUEUED',
+    'IN_PROGRESS',
+    'EXPECTED',
+    'WAITING',
+    'REQUESTED',
+  ]);
+  const failedNames: string[] = [];
+  const pendingNames: string[] = [];
+
+  for (const c of checks) {
+    const conclusion = c.conclusion.toUpperCase();
+    if (pendingStates.has(conclusion)) {
+      pendingNames.push(c.name);
+      continue;
+    }
+    if (alwaysRequired.has(c.name)) {
+      if (conclusion !== 'SUCCESS') failedNames.push(c.name);
+    } else if (conclusion !== 'SUCCESS' && conclusion !== 'SKIPPED' && conclusion !== 'NEUTRAL') {
+      failedNames.push(c.name);
+    }
+  }
+
+  if (failedNames.length > 0) {
+    return { status: 'failed', failedNames, pendingNames };
+  }
+  if (pendingNames.length > 0) {
+    return { status: 'pending', failedNames, pendingNames };
+  }
+  return { status: 'success', failedNames, pendingNames };
 }
 
 export function getPrChecks(
@@ -265,7 +313,7 @@ export function listProjectItems(
     '--owner',
     config.owner,
     '--limit',
-    '100',
+    '500',
     '--format',
     'json',
   ]);

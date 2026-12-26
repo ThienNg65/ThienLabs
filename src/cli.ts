@@ -2,22 +2,33 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { SCRUM_ROLES, type ScrumRole, FAILURE_CLASSES, type FailureClass, assertExecutionResult, assertTaskBrief } from './contracts.js';
+import {
+  type ConversationLiveness,
+  FAILURE_CLASSES,
+  type FailureClass,
+  SCRUM_ROLES,
+  type ScrumRole,
+  assertExecutionResult,
+  assertTaskBrief,
+  computeCurrentSprintId,
+} from './contracts.js';
 import { buildContext, initProject } from './context.js';
 import { approveTask, completeTask, dispatchTask, getLedgerPath, retryTask } from './dispatch.js';
-import { readGateFailures, readLedger, readPhaseMetrics } from './ledger.js';
+import { readLedger } from './ledger.js';
 import { parseMarkdownFile } from './parser.js';
 import { validateRepo } from './validate.js';
 import {
   type ScrumEventPayload,
+  buildSprintRetroData,
+  closeSprint,
   dispatchScrumRoleSession,
   executeReadyToMerge,
   generateSprintWikiArtifacts,
   getWatchdogStatus,
   handleScrumEvent,
   reconcileProject,
-  summarizeSprintRetroMetrics,
   validateIssueDoDFromGitHub,
   validateIssueDoRFromGitHub,
 } from './watchdog.js';
@@ -54,7 +65,9 @@ async function main(): Promise<void> {
     return;
   }
 
-  const rootDir = process.cwd();
+  const rootDir =
+    process.env.THIENLABS_ROOT?.trim() ||
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
   if (command === 'validate') {
     const { values } = parseArgs({
@@ -466,12 +479,26 @@ async function main(): Promise<void> {
     if (subcommand === 'reconcile') {
       const { values } = parseArgs({
         args: subRest,
-        options: { 'dry-run': { type: 'boolean', default: false } },
+        options: {
+          'dry-run': { type: 'boolean', default: false },
+          'liveness-file': { type: 'string' },
+        },
       });
+      let liveConversations: Record<string, ConversationLiveness> | undefined;
+      if (values['liveness-file']) {
+        const livenessPath = path.resolve(rootDir, values['liveness-file']);
+        if (fs.existsSync(livenessPath)) {
+          liveConversations = JSON.parse(fs.readFileSync(livenessPath, 'utf8')) as Record<
+            string,
+            ConversationLiveness
+          >;
+        }
+      }
       const result = reconcileProject({
         rootDir,
         dryRun: values['dry-run'],
         autoDispatch: !values['dry-run'],
+        liveConversations,
       });
       console.log(JSON.stringify(result, null, 2));
       return;
@@ -554,29 +581,45 @@ async function main(): Promise<void> {
         options: {
           sprint: { type: 'string' },
           dates: { type: 'string', default: 'TBD' },
+          offline: { type: 'boolean', default: false },
           'dry-run': { type: 'boolean', default: false },
         },
       });
-      if (!values.sprint) throw new Error('watchdog retro requires --sprint <YY.MM.X>');
-      const ledgerEvents = readLedger(getLedgerPath(rootDir));
+      const sprint = values.sprint?.trim() || computeCurrentSprintId();
       const sinceMs = Date.now() - 7 * 86_400_000;
-      const gateFailures = readGateFailures(rootDir, sinceMs);
-      const phaseMetrics = readPhaseMetrics(rootDir, { sinceMs });
-      const retroHighlights = summarizeSprintRetroMetrics(phaseMetrics, gateFailures);
+      const retroData = buildSprintRetroData({
+        rootDir,
+        sprint,
+        offline: values.offline,
+        sinceMs,
+      });
       const res = generateSprintWikiArtifacts({
         rootDir,
-        sprint: values.sprint,
+        sprint,
         dates: values.dates,
-        shipped: [],
-        carriedOver: [],
-        needsCustomer: [],
-        ledgerStats: {
-          totalEvents: ledgerEvents.length,
-          retries: ledgerEvents.filter((e) => e.status === 'retried').length,
-          blocked: ledgerEvents.filter((e) => e.status === 'blocked').length,
-          timeouts: 0,
+        shipped: retroData.shipped,
+        carriedOver: retroData.carriedOver,
+        needsCustomer: retroData.needsCustomer,
+        ledgerStats: retroData.ledgerStats,
+        retroHighlights: retroData.retroHighlights,
+        dryRun: values['dry-run'],
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (subcommand === 'sprint-close') {
+      const { values } = parseArgs({
+        args: subRest,
+        options: {
+          sprint: { type: 'string' },
+          dates: { type: 'string', default: 'TBD' },
+          'dry-run': { type: 'boolean', default: false },
         },
-        retroHighlights,
+      });
+      const res = closeSprint({
+        rootDir,
+        sprint: values.sprint?.trim() || computeCurrentSprintId(),
+        dates: values.dates,
         dryRun: values['dry-run'],
       });
       console.log(JSON.stringify(res, null, 2));

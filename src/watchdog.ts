@@ -3,12 +3,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  type ConversationLiveness,
   type IssueCheckpoint,
   type IssueLease,
   type ProjectStatus,
   ROLE_LEASE_TTL_MINUTES,
   type ScrumRole,
   type ValidationIssue,
+  computeCurrentSprintId,
   resolveRoleModel,
 } from './contracts.js';
 import {
@@ -27,6 +29,7 @@ import {
   type ProjectV2Config,
   addIssueLabels,
   addIssueToProject,
+  classifyPrChecks,
   defaultGhRunner,
   findLinkedPr,
   getIssue,
@@ -50,10 +53,12 @@ import {
   assertValidScrumTransition,
   collectLocalTranscriptMetrics,
   countActiveWip,
+  hasProcessedEvent,
+  isQaDockerMutexBusy,
   readGateFailures,
   readIssueLease,
   readPhaseMetrics,
-  reapExpiredLeases,
+  reapStaleLeases,
   recordGateFailure,
   recordPhaseMetric,
   recordProcessedEvent,
@@ -87,12 +92,23 @@ export interface WatchdogActionResult {
   validation_issues?: ValidationIssue[];
 }
 
+export interface CheckpointCounts {
+  planRejections: number;
+  codeRejections: number;
+  qaFailures: number;
+  syncResponsesSinceBlock: number;
+  blockingRole: ScrumRole | null;
+}
+
 export interface CheckpointSummary {
   all: IssueCheckpoint[];
   latest: IssueCheckpoint | null;
+  latestMeta: { commentId: number; createdAt: string } | null;
+  malformedLatest: { commentId: number; createdAt: string; error: string } | null;
   latestPlanApproved: IssueCheckpoint | null;
   latestCodeApproved: IssueCheckpoint | null;
   latestQaPassed: IssueCheckpoint | null;
+  counts: CheckpointCounts;
 }
 
 export function computeIdempotencyKey(payload: ScrumEventPayload): string {
@@ -104,11 +120,25 @@ export function computeIdempotencyKey(payload: ScrumEventPayload): string {
 
 export function parseLatestCheckpoints(comments: GitHubComment[]): CheckpointSummary {
   const all: IssueCheckpoint[] = [];
+  let latestMeta: { commentId: number; createdAt: string } | null = null;
+  let malformedAfterLatest: { commentId: number; createdAt: string; error: string } | null = null;
+
   for (const comment of comments) {
     try {
       const parsed = parseCheckpointComment(comment.body);
-      if (parsed) all.push(parsed);
-    } catch {
+      if (parsed) {
+        all.push(parsed);
+        latestMeta = { commentId: comment.id, createdAt: comment.createdAt };
+        malformedAfterLatest = null;
+      }
+    } catch (err) {
+      if (/<!--\s*thienlabs-checkpoint:v1\s*-->/.test(comment.body)) {
+        malformedAfterLatest = {
+          commentId: comment.id,
+          createdAt: comment.createdAt,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
       continue;
     }
   }
@@ -116,6 +146,9 @@ export function parseLatestCheckpoints(comments: GitHubComment[]): CheckpointSum
   let latestPlanApproved: IssueCheckpoint | null = null;
   let latestCodeApproved: IssueCheckpoint | null = null;
   let latestQaPassed: IssueCheckpoint | null = null;
+  let planRejections = 0;
+  let codeRejections = 0;
+  let qaFailures = 0;
 
   for (let i = all.length - 1; i >= 0; i--) {
     const cp = all[i];
@@ -125,12 +158,48 @@ export function parseLatestCheckpoints(comments: GitHubComment[]): CheckpointSum
     if (!latestQaPassed && cp.result === 'qa_passed') latestQaPassed = cp;
   }
 
+  for (const cp of all) {
+    if (cp.result === 'plan_changes_requested') planRejections += 1;
+    else if (cp.result === 'code_changes_requested') codeRejections += 1;
+    else if (cp.result === 'qa_failed') qaFailures += 1;
+  }
+
+  let syncResponsesSinceBlock = 0;
+  let blockingRole: ScrumRole | null = null;
+  for (let i = all.length - 1; i >= 0; i--) {
+    const cp = all[i];
+    if (!cp) continue;
+    if (cp.result === 'sync_resolved' || cp.result === 'sync_unresolved') break;
+    if (cp.result === 'sync_response') {
+      syncResponsesSinceBlock += 1;
+      continue;
+    }
+    if (
+      cp.result === 'blocked' ||
+      cp.result === 'plan_changes_requested' ||
+      cp.result === 'code_changes_requested' ||
+      cp.result === 'qa_failed'
+    ) {
+      blockingRole = cp.role;
+      break;
+    }
+  }
+
   return {
     all,
     latest: all.length > 0 ? (all[all.length - 1] ?? null) : null,
+    latestMeta,
+    malformedLatest: malformedAfterLatest,
     latestPlanApproved,
     latestCodeApproved,
     latestQaPassed,
+    counts: {
+      planRejections,
+      codeRejections,
+      qaFailures,
+      syncResponsesSinceBlock,
+      blockingRole,
+    },
   };
 }
 
@@ -154,11 +223,33 @@ function transitionProjectItem(options: {
   updateProjectItemStatus(config, item.itemId, optionId, runner);
 }
 
-function resolveCheckpointTransition(cp: IssueCheckpoint): {
+function roleForResumeStatus(status: ProjectStatus): ScrumRole | undefined {
+  switch (status) {
+    case 'Planning':
+      return 'dev-planner';
+    case 'Plan Review':
+    case 'Code Review':
+      return 'dev-reviewer';
+    case 'In Progress':
+      return 'dev-implementer';
+    case 'Ready to Test':
+      return 'qa-engineer';
+    case 'Ready to Merge':
+      return 'watchdog';
+    default:
+      return undefined;
+  }
+}
+
+function resolveCheckpointTransition(
+  cp: IssueCheckpoint,
+  summary?: CheckpointSummary,
+): {
   toStatus: ProjectStatus;
   dispatchedRole?: ScrumRole;
   addTeamSync?: boolean;
   removeTeamSync?: boolean;
+  addCarryover?: boolean;
   reason: string;
 } | null {
   switch (cp.result) {
@@ -179,8 +270,12 @@ function resolveCheckpointTransition(cp: IssueCheckpoint): {
         toStatus: 'Ready to Implement',
         reason: 'Reviewer approved Technical Plan with pinned plan_hash',
       };
-    case 'plan_changes_requested':
-      if (cp.retry_count + 1 >= 2) {
+    case 'plan_changes_requested': {
+      const effectivePlanRejections = Math.max(
+        cp.retry_count + 1,
+        summary?.counts.planRejections ?? 0,
+      );
+      if (effectivePlanRejections >= 2) {
         return {
           toStatus: 'Blocked',
           addTeamSync: true,
@@ -193,6 +288,7 @@ function resolveCheckpointTransition(cp: IssueCheckpoint): {
         dispatchedRole: 'dev-planner',
         reason: 'Plan changes requested; returning to Dev Planner',
       };
+    }
     case 'pr_ready':
       return {
         toStatus: 'Code Review',
@@ -205,8 +301,12 @@ function resolveCheckpointTransition(cp: IssueCheckpoint): {
         dispatchedRole: 'qa-engineer',
         reason: 'Reviewer approved PR diff; advancing to QA Engineer',
       };
-    case 'code_changes_requested':
-      if (cp.retry_count + 1 >= 2) {
+    case 'code_changes_requested': {
+      const effectiveCodeRejections = Math.max(
+        cp.retry_count + 1,
+        summary?.counts.codeRejections ?? 0,
+      );
+      if (effectiveCodeRejections >= 2) {
         return {
           toStatus: 'Blocked',
           addTeamSync: true,
@@ -219,14 +319,19 @@ function resolveCheckpointTransition(cp: IssueCheckpoint): {
         dispatchedRole: 'dev-implementer',
         reason: 'Code changes requested; returning to Dev Implementer',
       };
+    }
     case 'qa_passed':
       return {
         toStatus: 'Ready to Merge',
         dispatchedRole: 'watchdog',
         reason: 'QA passed on exact head_sha; ready for DoD merge gate',
       };
-    case 'qa_failed':
-      if (cp.retry_count + 1 >= 2) {
+    case 'qa_failed': {
+      const effectiveQaFailures = Math.max(
+        cp.retry_count + 1,
+        summary?.counts.qaFailures ?? 0,
+      );
+      if (effectiveQaFailures >= 2) {
         return {
           toStatus: 'Blocked',
           addTeamSync: true,
@@ -239,6 +344,7 @@ function resolveCheckpointTransition(cp: IssueCheckpoint): {
         dispatchedRole: 'dev-implementer',
         reason: 'QA failed with reproduction; returning to Dev Implementer',
       };
+    }
     case 'blocked':
       return {
         toStatus: 'Blocked',
@@ -246,11 +352,35 @@ function resolveCheckpointTransition(cp: IssueCheckpoint): {
         dispatchedRole: cp.sync_target_role ?? 'po',
         reason: `Role '${cp.role}' reported blocker; entering Team Sync with '${cp.sync_target_role ?? 'po'}'`,
       };
+    case 'sync_response': {
+      const exchanges = summary?.counts.syncResponsesSinceBlock ?? 1;
+      if (exchanges >= 2) {
+        return {
+          toStatus: 'Backlog',
+          removeTeamSync: true,
+          addCarryover: true,
+          reason: 'Team Sync reached max 2 exchanges; deferring to Backlog with sprint-carryover',
+        };
+      }
+      return {
+        toStatus: 'Blocked',
+        dispatchedRole: summary?.counts.blockingRole ?? 'po',
+        reason: `Team Sync exchange ${exchanges}/2 received; dispatching '${summary?.counts.blockingRole ?? 'po'}' for confirmation`,
+      };
+    }
+    case 'sync_unresolved':
+      return {
+        toStatus: 'Backlog',
+        removeTeamSync: true,
+        addCarryover: true,
+        reason: 'Team Sync unresolved; deferring to Backlog with sprint-carryover',
+      };
     case 'sync_resolved': {
       const target = cp.resume_status ?? 'Planning';
       return {
         toStatus: target,
         removeTeamSync: true,
+        dispatchedRole: roleForResumeStatus(target),
         reason: `Team Sync resolved; resuming '${target}'`,
       };
     }
@@ -259,30 +389,197 @@ function resolveCheckpointTransition(cp: IssueCheckpoint): {
   }
 }
 
+function syncLocalMain(repoDir: string, git: GitRunner): void {
+  try {
+    git.exec(['-C', repoDir, 'fetch', 'origin', 'main']);
+    const branch = git.exec(['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    const porcelain = git.exec(['-C', repoDir, 'status', '--porcelain']).trim();
+    if (branch === 'main' && porcelain === '') {
+      git.exec(['-C', repoDir, 'merge', '--ff-only', 'origin/main']);
+    }
+  } catch {
+    return;
+  }
+}
+
+function recordTransitionMetricOnce(options: {
+  rootDir: string;
+  repo: string;
+  issueNumber: number;
+  cp: IssueCheckpoint;
+  fromStatus: ProjectStatus;
+  toStatus: ProjectStatus;
+  activeLease: IssueLease | null;
+  nowMs: number;
+}): void {
+  const { rootDir, repo, issueNumber, cp, fromStatus, toStatus, activeLease, nowMs } = options;
+  const metricKey = `metric:${repo}#${issueNumber}:${cp.event_id}`;
+  if (!recordProcessedEvent(rootDir, metricKey, nowMs)) return;
+
+  const acquiredMs = activeLease?.acquired_at ? Date.parse(activeLease.acquired_at) : Number.NaN;
+  const durationSec = Number.isFinite(acquiredMs)
+    ? Math.max(0, Math.round((nowMs - acquiredMs) / 1000))
+    : 0;
+  const conversationId =
+    activeLease?.conversation_id ??
+    (activeLease?.run_id && activeLease.run_id !== 'manual' ? activeLease.run_id : undefined);
+  const transcriptMetrics = collectLocalTranscriptMetrics(conversationId ?? '');
+  const isReworkOrBlock =
+    cp.result === 'plan_changes_requested' ||
+    cp.result === 'code_changes_requested' ||
+    cp.result === 'qa_failed' ||
+    cp.result === 'blocked';
+  const lessonDetail =
+    cp.evidence.length > 0 ? `${cp.next_action}: ${cp.evidence.join('; ')}` : cp.next_action;
+
+  recordPhaseMetric(rootDir, {
+    timestamp: new Date(nowMs).toISOString(),
+    issue_number: issueNumber,
+    sprint: cp.sprint,
+    role: cp.role,
+    status_from: fromStatus,
+    status_to: toStatus,
+    outcome: cp.result,
+    rework_round: cp.retry_count,
+    duration_sec: durationSec,
+    tool_calls: transcriptMetrics.toolCalls,
+    est_tokens: transcriptMetrics.estTokens,
+    model: resolveRoleModel(cp.role),
+    conversation_id: conversationId,
+    lesson: isReworkOrBlock ? lessonDetail.trim() : undefined,
+  });
+}
+
+function dispatchRoleWithPreconditions(options: {
+  rootDir: string;
+  repo: string;
+  role: ScrumRole;
+  issueNumber: number;
+  sprint: string;
+  headSha?: string | null;
+  retryCount?: number;
+  repoDir?: string;
+  workspaceRoot?: string;
+  runner?: GhRunner;
+  git?: GitRunner;
+  launcher?: SessionLauncher;
+  nowMs?: number;
+}): {
+  dispatched: boolean;
+  reason: string;
+  run_id?: string;
+  envelope?: ScrumDispatchEnvelope;
+  launch_result?: SessionLaunchResult;
+} {
+  const {
+    rootDir,
+    repo,
+    role,
+    issueNumber,
+    sprint,
+    headSha = null,
+    retryCount = 0,
+    repoDir = 'C:\\projects\\ferry',
+    workspaceRoot = 'C:\\projects',
+    runner = defaultGhRunner,
+    git = defaultGitRunner,
+    launcher,
+    nowMs = Date.now(),
+  } = options;
+
+  let resolvedWorktree: string | null = null;
+  let resolvedHeadSha: string | null = headSha;
+  let prSummary: string | null = null;
+
+  if (role === 'dev-implementer') {
+    resolvedWorktree = ensureIssueWorktree({
+      repoDir,
+      workspaceRoot,
+      issueNumber,
+      slug: `issue-${issueNumber}`,
+      kind: 'impl',
+      git,
+    });
+    try {
+      const existingPr = findLinkedPr(repo, issueNumber, runner);
+      if (existingPr) {
+        resolvedHeadSha = existingPr.headRefOid;
+        prSummary = `Existing PR #${existingPr.number} (branch ${existingPr.headRefName ?? 'unknown'}, head ${existingPr.headRefOid}): push updates to this existing PR/branch; do NOT create a duplicate PR.`;
+      }
+    } catch {
+      prSummary = null;
+    }
+  } else if (role === 'qa-engineer') {
+    if (isQaDockerMutexBusy(rootDir, nowMs)) {
+      return {
+        dispatched: false,
+        reason: 'qa_docker_busy',
+      };
+    }
+    if (!resolvedHeadSha) {
+      try {
+        const linkedPr = findLinkedPr(repo, issueNumber, runner);
+        if (linkedPr) resolvedHeadSha = linkedPr.headRefOid;
+      } catch {
+        resolvedHeadSha = null;
+      }
+    }
+    resolvedWorktree = ensureIssueWorktree({
+      repoDir,
+      workspaceRoot,
+      issueNumber,
+      slug: 'qa',
+      kind: 'qa',
+      headSha: resolvedHeadSha,
+      git,
+    });
+  }
+
+  return dispatchScrumRoleSession({
+    rootDir,
+    repo,
+    role,
+    issueNumber,
+    sprint,
+    headSha: resolvedHeadSha,
+    worktreePath: resolvedWorktree,
+    prSummary,
+    retryCount,
+    runner,
+    launcher,
+    nowMs,
+  });
+}
+
 export function handleScrumEvent(options: {
   rootDir: string;
   payload: ScrumEventPayload;
   config?: ProjectV2Config;
   runner?: GhRunner;
+  git?: GitRunner;
   launcher?: SessionLauncher;
   dryRun?: boolean;
   autoDispatch?: boolean;
   nowMs?: number;
+  repoDir?: string;
+  workspaceRoot?: string;
 }): WatchdogActionResult {
   const {
     rootDir,
     payload,
     config = FERRY_PROJECT_CONFIG,
     runner = defaultGhRunner,
+    git = defaultGitRunner,
     launcher,
     dryRun = false,
     autoDispatch = false,
     nowMs = Date.now(),
+    repoDir = 'C:\\projects\\ferry',
+    workspaceRoot = 'C:\\projects',
   } = options;
 
   const key = computeIdempotencyKey(payload);
-  const isNew = recordProcessedEvent(rootDir, key, nowMs);
-  if (!isNew) {
+  if (hasProcessedEvent(rootDir, key, nowMs)) {
     return {
       action: 'ignored_duplicate',
       issue_number: payload.issue_number,
@@ -307,6 +604,24 @@ export function handleScrumEvent(options: {
         runner,
         dryRun,
       });
+      if (autoDispatch && !dryRun) {
+        const activeIter = item?.iteration ?? computeCurrentSprintId(nowMs);
+        dispatchRoleWithPreconditions({
+          rootDir,
+          repo: payload.repo,
+          role: 'dev-reviewer',
+          issueNumber: payload.issue_number,
+          sprint: activeIter,
+          headSha: payload.head_sha,
+          repoDir,
+          workspaceRoot,
+          runner,
+          git,
+          launcher,
+          nowMs,
+        });
+      }
+      if (!dryRun) recordProcessedEvent(rootDir, key, nowMs);
       return {
         action: 'sha_pin_invalidated',
         issue_number: payload.issue_number,
@@ -316,6 +631,7 @@ export function handleScrumEvent(options: {
         reason: `New PR commit '${payload.head_sha ?? 'unknown'}' invalidated prior approval/QA; reverted to Code Review`,
       };
     }
+    if (!dryRun) recordProcessedEvent(rootDir, key, nowMs);
     return {
       action: 'noop_pr_sync',
       issue_number: payload.issue_number,
@@ -337,6 +653,7 @@ export function handleScrumEvent(options: {
         updateProjectItemIteration(config, itemId, activeIter.id, runner);
       }
     }
+    if (!dryRun) recordProcessedEvent(rootDir, key, nowMs);
     return {
       action: 'intake_backlog',
       issue_number: payload.issue_number,
@@ -347,8 +664,10 @@ export function handleScrumEvent(options: {
 
   if (payload.event_type === 'issue_comment.created') {
     const comments = listIssueComments(payload.repo, payload.issue_number, runner);
-    const { latest } = parseLatestCheckpoints(comments);
+    const summary = parseLatestCheckpoints(comments);
+    const { latest } = summary;
     if (!latest) {
+      if (!dryRun) recordProcessedEvent(rootDir, key, nowMs);
       return {
         action: 'ignored_non_checkpoint',
         issue_number: payload.issue_number,
@@ -357,8 +676,9 @@ export function handleScrumEvent(options: {
       };
     }
 
-    const plan = resolveCheckpointTransition(latest);
+    const plan = resolveCheckpointTransition(latest, summary);
     if (!plan) {
+      if (!dryRun) recordProcessedEvent(rootDir, key, nowMs);
       return {
         action: 'noop_checkpoint',
         issue_number: payload.issue_number,
@@ -376,14 +696,14 @@ export function handleScrumEvent(options: {
       });
       if (dorIssues.length > 0) {
         const failedCodes = dorIssues.map((v) => v.code);
-        const summary = `DoR failed (${failedCodes.join(', ')})`;
+        const dorSummary = `DoR failed (${failedCodes.join(', ')})`;
         recordGateFailure(rootDir, {
           timestamp: new Date(nowMs).toISOString(),
           issue_number: payload.issue_number,
           phase: 'po_grooming',
           failed_codes: failedCodes,
           responsible_role: 'po',
-          summary,
+          summary: dorSummary,
         });
         const lastComment = comments[comments.length - 1]?.body ?? '';
         const alreadyPosted =
@@ -403,25 +723,86 @@ export function handleScrumEvent(options: {
           releaseIssueLease(rootDir, payload.issue_number, activeLease.run_id);
         }
         if (autoDispatch && latest.retry_count < 2) {
-          dispatchScrumRoleSession({
+          dispatchRoleWithPreconditions({
             rootDir,
             repo: payload.repo,
             role: 'po',
             issueNumber: payload.issue_number,
             sprint: latest.sprint,
             retryCount: latest.retry_count + 1,
+            repoDir,
+            workspaceRoot,
             runner,
+            git,
             launcher,
             nowMs,
           });
         }
+        recordProcessedEvent(rootDir, key, nowMs);
         return {
           action: 'dor_blocked_diagnosed',
           issue_number: payload.issue_number,
           from_status: currentStatus,
           validation_issues: dorIssues,
-          reason: summary,
+          reason: dorSummary,
         };
+      }
+    }
+
+    if (latest.result === 'pr_ready' && autoDispatch && !dryRun) {
+      const pr = findLinkedPr(payload.repo, payload.issue_number, runner);
+      if (pr) {
+        const checks = getPrChecks(payload.repo, pr.number, runner);
+        const checkSummary = classifyPrChecks(checks);
+        if (checkSummary.status === 'pending' || checkSummary.status === 'none') {
+          const activeLease = readIssueLease(rootDir, payload.issue_number);
+          if (activeLease) releaseIssueLease(rootDir, payload.issue_number, activeLease.run_id);
+          recordProcessedEvent(rootDir, key, nowMs);
+          return {
+            action: 'waiting_for_ci',
+            issue_number: payload.issue_number,
+            from_status: currentStatus,
+            to_status: currentStatus,
+            reason: `PR #${pr.number} CI checks pending (${checkSummary.pendingNames.join(', ') || 'queued'}); waiting before Code Review`,
+          };
+        }
+        if (checkSummary.status === 'failed') {
+          const activeLease = readIssueLease(rootDir, payload.issue_number);
+          if (activeLease) releaseIssueLease(rootDir, payload.issue_number, activeLease.run_id);
+          const ciKey = `ci-fail:${payload.repo}#${payload.issue_number}:${pr.headRefOid}`;
+          if (recordProcessedEvent(rootDir, ciKey, nowMs)) {
+            postIssueComment(
+              payload.repo,
+              payload.issue_number,
+              `## Watchdog CI Gate Hold: \`In Progress\` -> \`Code Review\`\n\nPR #${pr.number} (\`${pr.headRefOid}\`) has failing CI checks: ${checkSummary.failedNames.join(', ')}.\n\n**Autonomous Recovery:** Re-dispatching \`dev-implementer\` to fix CI before Code Review.`,
+              runner,
+            );
+          }
+          dispatchRoleWithPreconditions({
+            rootDir,
+            repo: payload.repo,
+            role: 'dev-implementer',
+            issueNumber: payload.issue_number,
+            sprint: latest.sprint,
+            headSha: pr.headRefOid,
+            retryCount: latest.retry_count + 1,
+            repoDir,
+            workspaceRoot,
+            runner,
+            git,
+            launcher,
+            nowMs,
+          });
+          recordProcessedEvent(rootDir, key, nowMs);
+          return {
+            action: 'ci_failed_rework',
+            issue_number: payload.issue_number,
+            from_status: currentStatus,
+            to_status: currentStatus,
+            dispatched_role: 'dev-implementer',
+            reason: `PR #${pr.number} CI failed (${checkSummary.failedNames.join(', ')}); returned to Implementer`,
+          };
+        }
       }
     }
 
@@ -448,39 +829,21 @@ export function handleScrumEvent(options: {
           // ignore missing label
         }
       }
+      if (plan.addCarryover) {
+        addIssueLabels(payload.repo, payload.issue_number, ['sprint-carryover'], runner);
+        removeIssueWorktree({ repoDir, workspaceRoot, issueNumber: payload.issue_number, kind: 'impl', git });
+        removeIssueWorktree({ repoDir, workspaceRoot, issueNumber: payload.issue_number, kind: 'qa', git });
+      }
       const activeLease = readIssueLease(rootDir, payload.issue_number);
-      const acquiredMs = activeLease?.acquired_at ? Date.parse(activeLease.acquired_at) : Number.NaN;
-      const durationSec = Number.isFinite(acquiredMs)
-        ? Math.max(0, Math.round((Date.now() - acquiredMs) / 1000))
-        : 0;
-      const conversationId =
-        activeLease?.conversation_id ??
-        (activeLease?.run_id && activeLease.run_id !== 'manual' ? activeLease.run_id : undefined);
-      const transcriptMetrics = collectLocalTranscriptMetrics(conversationId ?? '');
-      const isReworkOrBlock =
-        latest.result === 'plan_changes_requested' ||
-        latest.result === 'code_changes_requested' ||
-        latest.result === 'qa_failed' ||
-        latest.result === 'blocked';
-      const lessonDetail =
-        latest.evidence.length > 0
-          ? `${latest.next_action}: ${latest.evidence.join('; ')}`
-          : latest.next_action;
-      recordPhaseMetric(rootDir, {
-        timestamp: new Date().toISOString(),
-        issue_number: payload.issue_number,
-        sprint: latest.sprint,
-        role: latest.role,
-        status_from: currentStatus,
-        status_to: plan.toStatus,
-        outcome: latest.result,
-        rework_round: latest.retry_count,
-        duration_sec: durationSec,
-        tool_calls: transcriptMetrics.toolCalls,
-        est_tokens: transcriptMetrics.estTokens,
-        model: resolveRoleModel(latest.role),
-        conversation_id: conversationId,
-        lesson: isReworkOrBlock ? lessonDetail.trim() : undefined,
+      recordTransitionMetricOnce({
+        rootDir,
+        repo: payload.repo,
+        issueNumber: payload.issue_number,
+        cp: latest,
+        fromStatus: currentStatus,
+        toStatus: plan.toStatus,
+        activeLease,
+        nowMs,
       });
 
       if (autoDispatch) {
@@ -493,8 +856,11 @@ export function handleScrumEvent(options: {
             repo: payload.repo,
             issueNumber: payload.issue_number,
             sprint: latest.sprint,
+            repoDir,
+            workspaceRoot,
             config,
             runner,
+            git,
             launcher,
             autoRecover: true,
           });
@@ -508,48 +874,56 @@ export function handleScrumEvent(options: {
             runner,
             dryRun: false,
           });
-          dispatchScrumRoleSession({
+          dispatchRoleWithPreconditions({
             rootDir,
             repo: payload.repo,
             role: 'dev-planner',
             issueNumber: payload.issue_number,
             sprint: latest.sprint,
+            repoDir,
+            workspaceRoot,
             runner,
+            git,
             launcher,
             nowMs,
           });
         } else if (latest.result === 'plan_approved') {
           const activeWip = countActiveWip(
-            items.map((i) => i.status).filter((s): s is ProjectStatus => s !== null),
+            items
+              .filter((i) => !i.repo || i.repo === payload.repo)
+              .map((i) => i.status)
+              .filter((s): s is ProjectStatus => s !== null),
           );
           if (activeWip < 2) {
-            transitionProjectItem({
-              config,
-              item,
-              fromStatus: 'Ready to Implement',
-              toStatus: 'In Progress',
-              issueNumber: payload.issue_number,
-              runner,
-              dryRun: false,
-            });
-            const wtPath = ensureIssueWorktree({
-              repoDir: 'C:\\projects\\ferry',
-              workspaceRoot: 'C:\\projects',
-              issueNumber: payload.issue_number,
-              slug: `issue-${payload.issue_number}`,
-              kind: 'impl',
-            });
-            dispatchScrumRoleSession({
+            const launch = dispatchRoleWithPreconditions({
               rootDir,
               repo: payload.repo,
               role: 'dev-implementer',
               issueNumber: payload.issue_number,
               sprint: latest.sprint,
-              worktreePath: wtPath,
+              repoDir,
+              workspaceRoot,
               runner,
+              git,
               launcher,
               nowMs,
             });
+            if (launch.dispatched) {
+              try {
+                transitionProjectItem({
+                  config,
+                  item,
+                  fromStatus: 'Ready to Implement',
+                  toStatus: 'In Progress',
+                  issueNumber: payload.issue_number,
+                  runner,
+                  dryRun: false,
+                });
+              } catch (err) {
+                if (launch.run_id) releaseIssueLease(rootDir, payload.issue_number, launch.run_id);
+                throw err;
+              }
+            }
           }
         } else if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
           const nextRetryCount =
@@ -558,7 +932,7 @@ export function handleScrumEvent(options: {
             latest.result === 'qa_failed'
               ? latest.retry_count + 1
               : latest.retry_count;
-          dispatchScrumRoleSession({
+          dispatchRoleWithPreconditions({
             rootDir,
             repo: payload.repo,
             role: plan.dispatchedRole,
@@ -566,12 +940,16 @@ export function handleScrumEvent(options: {
             sprint: latest.sprint,
             headSha: latest.head_sha,
             retryCount: nextRetryCount,
+            repoDir,
+            workspaceRoot,
             runner,
+            git,
             launcher,
             nowMs,
           });
         }
       }
+      recordProcessedEvent(rootDir, key, nowMs);
     }
 
     return {
@@ -584,6 +962,7 @@ export function handleScrumEvent(options: {
     };
   }
 
+  if (!dryRun) recordProcessedEvent(rootDir, key, nowMs);
   return {
     action: 'recorded_event',
     issue_number: payload.issue_number,
@@ -592,10 +971,105 @@ export function handleScrumEvent(options: {
   };
 }
 
+function maybeReleaseCompletedLease(options: {
+  rootDir: string;
+  repo: string;
+  issueNumber: number;
+  runner: GhRunner;
+}): IssueLease | null {
+  const { rootDir, repo, issueNumber, runner } = options;
+  const activeLease = readIssueLease(rootDir, issueNumber);
+  if (!activeLease) return null;
+  const acquiredMs = Date.parse(activeLease.acquired_at);
+  const comments = listIssueComments(repo, issueNumber, runner);
+  const hasNewerCheckpoint = comments.some((comment) => {
+    const commentMs = Date.parse(comment.createdAt);
+    if (!Number.isFinite(commentMs) || (Number.isFinite(acquiredMs) && commentMs < acquiredMs)) {
+      return false;
+    }
+    try {
+      const parsed = parseCheckpointComment(comment.body);
+      if (parsed !== null && parsed.role === activeLease.role) return true;
+    } catch {
+      if (/<!--\s*thienlabs-checkpoint:v1\s*-->/.test(comment.body)) return true;
+    }
+    return false;
+  });
+  if (hasNewerCheckpoint) {
+    releaseIssueLease(rootDir, issueNumber, activeLease.run_id);
+    return null;
+  }
+  return activeLease;
+}
+
+function handleMalformedCheckpointIfPresent(options: {
+  rootDir: string;
+  repo: string;
+  issueNumber: number;
+  role: ScrumRole;
+  sprint: string;
+  summary: CheckpointSummary;
+  status: ProjectStatus;
+  repoDir: string;
+  workspaceRoot: string;
+  runner: GhRunner;
+  git: GitRunner;
+  launcher?: SessionLauncher;
+  nowMs: number;
+}): WatchdogActionResult | null {
+  const {
+    rootDir,
+    repo,
+    issueNumber,
+    role,
+    sprint,
+    summary,
+    status,
+    repoDir,
+    workspaceRoot,
+    runner,
+    git,
+    launcher,
+    nowMs,
+  } = options;
+  if (!summary.malformedLatest) return null;
+  const diagKey = `malformed-cp:${repo}#${issueNumber}:${summary.malformedLatest.commentId}`;
+  if (recordProcessedEvent(rootDir, diagKey, nowMs)) {
+    postIssueComment(
+      repo,
+      issueNumber,
+      `## Watchdog Checkpoint Parse Error\n\nLatest \`thienlabs-checkpoint:v1\` comment (#${summary.malformedLatest.commentId}) could not be parsed: \`${summary.malformedLatest.error}\`.\n\n**Autonomous Recovery:** Re-dispatching \`${role}\` to post a valid YAML checkpoint block.`,
+      runner,
+    );
+  }
+  const launch = dispatchRoleWithPreconditions({
+    rootDir,
+    repo,
+    role,
+    issueNumber,
+    sprint,
+    repoDir,
+    workspaceRoot,
+    runner,
+    git,
+    launcher,
+    nowMs,
+  });
+  return {
+    action: 'recovered_malformed_checkpoint',
+    issue_number: issueNumber,
+    from_status: status,
+    to_status: status,
+    dispatched_role: launch.dispatched ? role : undefined,
+    reason: `Malformed checkpoint #${summary.malformedLatest.commentId}; re-dispatched ${role}`,
+  };
+}
+
 export function reconcileProject(options: {
   rootDir: string;
   config?: ProjectV2Config;
   runner?: GhRunner;
+  git?: GitRunner;
   launcher?: SessionLauncher;
   dryRun?: boolean;
   autoDispatch?: boolean;
@@ -604,6 +1078,9 @@ export function reconcileProject(options: {
   poReplenishTarget?: number;
   nowMs?: number;
   isPidAlive?: (pid: number) => boolean;
+  liveConversations?: Record<string, ConversationLiveness>;
+  repoDir?: string;
+  workspaceRoot?: string;
 }): {
   reapedLeases: IssueLease[];
   activeWip: number;
@@ -613,20 +1090,33 @@ export function reconcileProject(options: {
     rootDir,
     config = FERRY_PROJECT_CONFIG,
     runner = defaultGhRunner,
+    git = defaultGitRunner,
     launcher,
     dryRun = false,
     autoDispatch = false,
-    defaultSprint = '26.12.C',
+    nowMs = Date.now(),
+    defaultSprint = computeCurrentSprintId(nowMs),
     targetRepo = 'ThienNg65/ferry',
     poReplenishTarget = 2,
-    nowMs = Date.now(),
     isPidAlive,
+    liveConversations,
+    repoDir = 'C:\\projects\\ferry',
+    workspaceRoot = 'C:\\projects',
   } = options;
 
-  const reapedLeases = reapExpiredLeases(rootDir, nowMs, isPidAlive);
+  const reapedLeases = reapStaleLeases(rootDir, {
+    nowMs,
+    isPidAlive,
+    liveConversations,
+  });
+  if (autoDispatch && !dryRun) {
+    syncLocalMain(repoDir, git);
+  }
+
   const items = listProjectItems(config, runner);
+  const targetItems = items.filter((i) => !i.repo || i.repo === targetRepo);
   let activeWip = countActiveWip(
-    items.map((i) => i.status).filter((s): s is ProjectStatus => s !== null),
+    targetItems.map((i) => i.status).filter((s): s is ProjectStatus => s !== null),
   );
   const actions: WatchdogActionResult[] = [];
   const inFlightStatuses: readonly ProjectStatus[] = [
@@ -642,33 +1132,57 @@ export function reconcileProject(options: {
   ];
   const inFlightIssues = new Set<number>();
   const doneIssues = new Set<number>();
-  for (const item of items) {
-    if (item.repo !== targetRepo || !item.status) continue;
+  for (const item of targetItems) {
+    if (!item.status) continue;
     if (item.status === 'Done') doneIssues.add(item.issueNumber);
     else if (inFlightStatuses.includes(item.status)) inFlightIssues.add(item.issueNumber);
   }
 
-  for (const item of items) {
+  for (const item of targetItems) {
+    const sprint = item.iteration ?? defaultSprint;
     if (item.status === 'Sprint Ready') {
-      transitionProjectItem({
-        config,
-        item,
-        fromStatus: 'Sprint Ready',
-        toStatus: 'Planning',
-        issueNumber: item.issueNumber,
-        runner,
-        dryRun,
-      });
       if (autoDispatch && !dryRun && item.repo) {
-        dispatchScrumRoleSession({
+        if (maybeReleaseCompletedLease({ rootDir, repo: item.repo, issueNumber: item.issueNumber, runner })) {
+          continue;
+        }
+        const launch = dispatchRoleWithPreconditions({
           rootDir,
           repo: item.repo,
           role: 'dev-planner',
           issueNumber: item.issueNumber,
-          sprint: item.iteration ?? defaultSprint,
+          sprint,
+          repoDir,
+          workspaceRoot,
           runner,
+          git,
           launcher,
           nowMs,
+        });
+        if (launch.dispatched) {
+          try {
+            transitionProjectItem({
+              config,
+              item,
+              fromStatus: 'Sprint Ready',
+              toStatus: 'Planning',
+              issueNumber: item.issueNumber,
+              runner,
+              dryRun: false,
+            });
+          } catch (err) {
+            if (launch.run_id) releaseIssueLease(rootDir, item.issueNumber, launch.run_id);
+            throw err;
+          }
+        }
+      } else {
+        transitionProjectItem({
+          config,
+          item,
+          fromStatus: 'Sprint Ready',
+          toStatus: 'Planning',
+          issueNumber: item.issueNumber,
+          runner,
+          dryRun,
         });
       }
       actions.push({
@@ -679,37 +1193,56 @@ export function reconcileProject(options: {
         dispatched_role: 'dev-planner',
         reason: 'Reconciler promoted Sprint Ready story to Planning',
       });
-    } else if (item.status === 'Ready to Implement') {
+      continue;
+    }
+
+    if (item.status === 'Ready to Implement') {
       if (activeWip < 2) {
-        transitionProjectItem({
-          config,
-          item,
-          fromStatus: 'Ready to Implement',
-          toStatus: 'In Progress',
-          issueNumber: item.issueNumber,
-          runner,
-          dryRun,
-        });
-        activeWip += 1;
         if (autoDispatch && !dryRun && item.repo) {
-          const wtPath = ensureIssueWorktree({
-            repoDir: 'C:\\projects\\ferry',
-            workspaceRoot: 'C:\\projects',
-            issueNumber: item.issueNumber,
-            slug: `issue-${item.issueNumber}`,
-            kind: 'impl',
-          });
-          dispatchScrumRoleSession({
+          if (maybeReleaseCompletedLease({ rootDir, repo: item.repo, issueNumber: item.issueNumber, runner })) {
+            continue;
+          }
+          const launch = dispatchRoleWithPreconditions({
             rootDir,
             repo: item.repo,
             role: 'dev-implementer',
             issueNumber: item.issueNumber,
-            sprint: item.iteration ?? defaultSprint,
-            worktreePath: wtPath,
+            sprint,
+            repoDir,
+            workspaceRoot,
             runner,
+            git,
             launcher,
             nowMs,
           });
+          if (launch.dispatched) {
+            try {
+              transitionProjectItem({
+                config,
+                item,
+                fromStatus: 'Ready to Implement',
+                toStatus: 'In Progress',
+                issueNumber: item.issueNumber,
+                runner,
+                dryRun: false,
+              });
+              activeWip += 1;
+            } catch (err) {
+              if (launch.run_id) releaseIssueLease(rootDir, item.issueNumber, launch.run_id);
+              throw err;
+            }
+          }
+        } else {
+          transitionProjectItem({
+            config,
+            item,
+            fromStatus: 'Ready to Implement',
+            toStatus: 'In Progress',
+            issueNumber: item.issueNumber,
+            runner,
+            dryRun,
+          });
+          activeWip += 1;
         }
         actions.push({
           action: 'start_implementation',
@@ -727,99 +1260,590 @@ export function reconcileProject(options: {
           reason: `WIP limit reached (${activeWip}/2); story remains queued in Ready to Implement`,
         });
       }
-    } else if (item.status === 'Ready to Merge' && autoDispatch && !dryRun && item.repo) {
-      let activeLease = readIssueLease(rootDir, item.issueNumber);
-      if (activeLease) {
-        const acquiredMs = Date.parse(activeLease.acquired_at);
-        const comments = listIssueComments(item.repo, item.issueNumber, runner);
-        const hasNewerCheckpoint = comments.some((comment) => {
-          const commentMs = Date.parse(comment.createdAt);
-          if (!Number.isFinite(commentMs) || (Number.isFinite(acquiredMs) && commentMs < acquiredMs)) {
-            return false;
-          }
-          try {
-            const parsed = parseCheckpointComment(comment.body);
-            return parsed !== null && parsed.role === activeLease?.role;
-          } catch {
-            return false;
-          }
-        });
-        if (hasNewerCheckpoint) {
-          releaseIssueLease(rootDir, item.issueNumber, activeLease.run_id);
-          activeLease = null;
-        }
-      }
-      if (!activeLease) {
-        const mergeRes = executeReadyToMerge({
-          rootDir,
-          repo: item.repo,
-          issueNumber: item.issueNumber,
-          sprint: item.iteration ?? defaultSprint,
-          config,
-          runner,
-          launcher,
-          autoRecover: true,
-        });
-        actions.push({
-          action: mergeRes.merged ? 'auto_merged' : 'dod_blocked_diagnosed',
-          issue_number: item.issueNumber,
-          from_status: 'Ready to Merge',
-          to_status: mergeRes.merged ? 'Done' : undefined,
-          reason: mergeRes.reason,
-          validation_issues: mergeRes.validation_issues,
-        });
-        if (mergeRes.merged) {
-          doneIssues.add(item.issueNumber);
-          inFlightIssues.delete(item.issueNumber);
-        }
-      }
-    } else if (
-      (item.status === 'Plan Review' || item.status === 'Code Review' || item.status === 'Ready to Test') &&
-      autoDispatch &&
-      !dryRun &&
-      item.repo
-    ) {
-      if (!readIssueLease(rootDir, item.issueNumber)) {
-        const comments = listIssueComments(item.repo, item.issueNumber, runner);
-        const { latest } = parseLatestCheckpoints(comments);
-        const expectedResult =
-          item.status === 'Plan Review'
-            ? 'plan_approved'
-            : item.status === 'Code Review'
-              ? 'code_approved'
-              : 'qa_passed';
-        if (latest && latest.result === expectedResult) {
-          const plan = resolveCheckpointTransition(latest);
-          if (plan) {
+      continue;
+    }
+
+    if (!autoDispatch || dryRun || !item.repo || !item.status) continue;
+    if (item.status === 'Done') continue;
+
+    const activeLease = maybeReleaseCompletedLease({
+      rootDir,
+      repo: item.repo,
+      issueNumber: item.issueNumber,
+      runner,
+    });
+    if (activeLease) continue;
+
+    const repo = item.repo;
+    const comments = listIssueComments(repo, item.issueNumber, runner);
+    const summary = parseLatestCheckpoints(comments);
+    const { latest } = summary;
+
+    if (item.status === 'Backlog') {
+      if (latest?.result === 'po_groomed') {
+        const dorIssues = validateIssueDoRFromGitHub({ repo, issueNumber: item.issueNumber, config, runner });
+        if (dorIssues.length === 0) {
+          recordTransitionMetricOnce({
+            rootDir,
+            repo,
+            issueNumber: item.issueNumber,
+            cp: latest,
+            fromStatus: 'Backlog',
+            toStatus: 'Sprint Ready',
+            activeLease: null,
+            nowMs,
+          });
+          transitionProjectItem({
+            config,
+            item,
+            fromStatus: 'Backlog',
+            toStatus: 'Sprint Ready',
+            issueNumber: item.issueNumber,
+            runner,
+            dryRun: false,
+          });
+          const launch = dispatchRoleWithPreconditions({
+            rootDir,
+            repo,
+            role: 'dev-planner',
+            issueNumber: item.issueNumber,
+            sprint: latest.sprint,
+            repoDir,
+            workspaceRoot,
+            runner,
+            git,
+            launcher,
+            nowMs,
+          });
+          if (launch.dispatched) {
             transitionProjectItem({
               config,
               item,
-              fromStatus: item.status,
+              fromStatus: 'Sprint Ready',
+              toStatus: 'Planning',
+              issueNumber: item.issueNumber,
+              runner,
+              dryRun: false,
+            });
+          }
+          actions.push({
+            action: 'recovered_stuck_phase',
+            issue_number: item.issueNumber,
+            from_status: 'Backlog',
+            to_status: 'Planning',
+            dispatched_role: 'dev-planner',
+            reason: 'Reconciler promoted groomed Backlog story to Planning',
+          });
+        } else {
+          const failedCodes = dorIssues.map((v) => v.code);
+          const dorKey = `dor-hold:${repo}#${item.issueNumber}:${failedCodes.join(',')}:${latest.event_id}`;
+          if (recordProcessedEvent(rootDir, dorKey, nowMs)) {
+            const lines = dorIssues.map((v) => `- **${v.code}:** ${v.message} (Fix: ${v.fixHint})`);
+            postIssueComment(
+              repo,
+              item.issueNumber,
+              `## Watchdog Gate Hold: \`Backlog\` -> \`Sprint Ready\`\n\nAutonomous grooming for Issue #${item.issueNumber} is paused because the following Definition of Ready checks failed:\n${lines.join('\n')}\n\n**Autonomous Recovery:** Re-dispatching \`po\` to resolve and re-submit.`,
+              runner,
+            );
+          }
+          dispatchRoleWithPreconditions({
+            rootDir,
+            repo,
+            role: 'po',
+            issueNumber: item.issueNumber,
+            sprint: latest.sprint,
+            retryCount: latest.retry_count + 1,
+            repoDir,
+            workspaceRoot,
+            runner,
+            git,
+            launcher,
+            nowMs,
+          });
+          actions.push({
+            action: 'dor_blocked_diagnosed',
+            issue_number: item.issueNumber,
+            from_status: 'Backlog',
+            dispatched_role: 'po',
+            validation_issues: dorIssues,
+            reason: `DoR failed (${failedCodes.join(', ')})`,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (item.status === 'Planning') {
+      const malformedAction = handleMalformedCheckpointIfPresent({
+        rootDir,
+        repo,
+        issueNumber: item.issueNumber,
+        role: 'dev-planner',
+        sprint,
+        summary,
+        status: item.status,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      if (malformedAction) {
+        actions.push(malformedAction);
+        continue;
+      }
+      if (latest?.result === 'plan_submitted' || latest?.result === 'blocked') {
+        const plan = resolveCheckpointTransition(latest, summary);
+        if (plan) {
+          recordTransitionMetricOnce({
+            rootDir,
+            repo,
+            issueNumber: item.issueNumber,
+            cp: latest,
+            fromStatus: 'Planning',
+            toStatus: plan.toStatus,
+            activeLease: null,
+            nowMs,
+          });
+          transitionProjectItem({
+            config,
+            item,
+            fromStatus: 'Planning',
+            toStatus: plan.toStatus,
+            issueNumber: item.issueNumber,
+            runner,
+            dryRun: false,
+          });
+          if (plan.addTeamSync) addIssueLabels(repo, item.issueNumber, ['team-sync'], runner);
+          if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
+            dispatchRoleWithPreconditions({
+              rootDir,
+              repo,
+              role: plan.dispatchedRole,
+              issueNumber: item.issueNumber,
+              sprint: latest.sprint,
+              repoDir,
+              workspaceRoot,
+              runner,
+              git,
+              launcher,
+              nowMs,
+            });
+          }
+          actions.push({
+            action: 'recovered_stuck_phase',
+            issue_number: item.issueNumber,
+            from_status: 'Planning',
+            to_status: plan.toStatus,
+            dispatched_role: plan.dispatchedRole,
+            reason: plan.reason,
+          });
+          continue;
+        }
+      }
+      dispatchRoleWithPreconditions({
+        rootDir,
+        repo,
+        role: 'dev-planner',
+        issueNumber: item.issueNumber,
+        sprint,
+        retryCount: summary.counts.planRejections,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      actions.push({
+        action: 'recovered_zombie_phase',
+        issue_number: item.issueNumber,
+        from_status: 'Planning',
+        to_status: 'Planning',
+        dispatched_role: 'dev-planner',
+        reason: 'Reconciler re-dispatched Dev Planner for lease-free Planning story',
+      });
+      continue;
+    }
+
+    if (item.status === 'Plan Review') {
+      const malformedAction = handleMalformedCheckpointIfPresent({
+        rootDir,
+        repo,
+        issueNumber: item.issueNumber,
+        role: 'dev-reviewer',
+        sprint,
+        summary,
+        status: item.status,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      if (malformedAction) {
+        actions.push(malformedAction);
+        continue;
+      }
+      if (
+        latest &&
+        (latest.result === 'plan_approved' ||
+          latest.result === 'plan_changes_requested' ||
+          latest.result === 'blocked')
+      ) {
+        const plan = resolveCheckpointTransition(latest, summary);
+        if (plan) {
+          recordTransitionMetricOnce({
+            rootDir,
+            repo,
+            issueNumber: item.issueNumber,
+            cp: latest,
+            fromStatus: 'Plan Review',
+            toStatus: plan.toStatus,
+            activeLease: null,
+            nowMs,
+          });
+          transitionProjectItem({
+            config,
+            item,
+            fromStatus: 'Plan Review',
+            toStatus: plan.toStatus,
+            issueNumber: item.issueNumber,
+            runner,
+            dryRun: false,
+          });
+          if (plan.addTeamSync) addIssueLabels(repo, item.issueNumber, ['team-sync'], runner);
+          if (plan.toStatus === 'Ready to Implement' && activeWip < 2) {
+            const launch = dispatchRoleWithPreconditions({
+              rootDir,
+              repo,
+              role: 'dev-implementer',
+              issueNumber: item.issueNumber,
+              sprint: latest.sprint,
+              repoDir,
+              workspaceRoot,
+              runner,
+              git,
+              launcher,
+              nowMs,
+            });
+            if (launch.dispatched) {
+              transitionProjectItem({
+                config,
+                item,
+                fromStatus: 'Ready to Implement',
+                toStatus: 'In Progress',
+                issueNumber: item.issueNumber,
+                runner,
+                dryRun: false,
+              });
+              activeWip += 1;
+            }
+          } else if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
+            dispatchRoleWithPreconditions({
+              rootDir,
+              repo,
+              role: plan.dispatchedRole,
+              issueNumber: item.issueNumber,
+              sprint: latest.sprint,
+              retryCount: summary.counts.planRejections,
+              repoDir,
+              workspaceRoot,
+              runner,
+              git,
+              launcher,
+              nowMs,
+            });
+          }
+          actions.push({
+            action: 'recovered_stuck_phase',
+            issue_number: item.issueNumber,
+            from_status: 'Plan Review',
+            to_status: plan.toStatus,
+            dispatched_role: plan.dispatchedRole,
+            reason: `Reconciler recovered '${latest.result}' transition`,
+          });
+          continue;
+        }
+      }
+      dispatchRoleWithPreconditions({
+        rootDir,
+        repo,
+        role: 'dev-reviewer',
+        issueNumber: item.issueNumber,
+        sprint,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      actions.push({
+        action: 'recovered_zombie_phase',
+        issue_number: item.issueNumber,
+        from_status: 'Plan Review',
+        to_status: 'Plan Review',
+        dispatched_role: 'dev-reviewer',
+        reason: 'Reconciler re-dispatched Dev Reviewer for lease-free Plan Review story',
+      });
+      continue;
+    }
+
+    if (item.status === 'In Progress') {
+      const malformedAction = handleMalformedCheckpointIfPresent({
+        rootDir,
+        repo,
+        issueNumber: item.issueNumber,
+        role: 'dev-implementer',
+        sprint,
+        summary,
+        status: item.status,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      if (malformedAction) {
+        actions.push(malformedAction);
+        continue;
+      }
+      if (latest?.result === 'blocked') {
+        const plan = resolveCheckpointTransition(latest, summary);
+        if (plan) {
+          recordTransitionMetricOnce({
+            rootDir,
+            repo,
+            issueNumber: item.issueNumber,
+            cp: latest,
+            fromStatus: 'In Progress',
+            toStatus: 'Blocked',
+            activeLease: null,
+            nowMs,
+          });
+          transitionProjectItem({
+            config,
+            item,
+            fromStatus: 'In Progress',
+            toStatus: 'Blocked',
+            issueNumber: item.issueNumber,
+            runner,
+            dryRun: false,
+          });
+          addIssueLabels(repo, item.issueNumber, ['team-sync'], runner);
+          if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
+            dispatchRoleWithPreconditions({
+              rootDir,
+              repo,
+              role: plan.dispatchedRole,
+              issueNumber: item.issueNumber,
+              sprint: latest.sprint,
+              repoDir,
+              workspaceRoot,
+              runner,
+              git,
+              launcher,
+              nowMs,
+            });
+          }
+          actions.push({
+            action: 'recovered_stuck_phase',
+            issue_number: item.issueNumber,
+            from_status: 'In Progress',
+            to_status: 'Blocked',
+            dispatched_role: plan.dispatchedRole,
+            reason: plan.reason,
+          });
+          continue;
+        }
+      }
+      if (latest?.result === 'pr_ready') {
+        const pr = findLinkedPr(repo, item.issueNumber, runner);
+        if (pr) {
+          const checkSummary = classifyPrChecks(getPrChecks(repo, pr.number, runner));
+          if (checkSummary.status === 'pending' || checkSummary.status === 'none') {
+            actions.push({
+              action: 'waiting_for_ci',
+              issue_number: item.issueNumber,
+              from_status: 'In Progress',
+              to_status: 'In Progress',
+              reason: `PR #${pr.number} CI checks pending; waiting before Code Review`,
+            });
+            continue;
+          }
+          if (checkSummary.status === 'failed') {
+            const ciKey = `ci-fail:${repo}#${item.issueNumber}:${pr.headRefOid}`;
+            if (recordProcessedEvent(rootDir, ciKey, nowMs)) {
+              postIssueComment(
+                repo,
+                item.issueNumber,
+                `## Watchdog CI Gate Hold: \`In Progress\` -> \`Code Review\`\n\nPR #${pr.number} (\`${pr.headRefOid}\`) has failing CI checks: ${checkSummary.failedNames.join(', ')}.\n\n**Autonomous Recovery:** Re-dispatching \`dev-implementer\` to fix CI before Code Review.`,
+                runner,
+              );
+            }
+            dispatchRoleWithPreconditions({
+              rootDir,
+              repo,
+              role: 'dev-implementer',
+              issueNumber: item.issueNumber,
+              sprint: latest.sprint,
+              headSha: pr.headRefOid,
+              retryCount: latest.retry_count + 1,
+              repoDir,
+              workspaceRoot,
+              runner,
+              git,
+              launcher,
+              nowMs,
+            });
+            actions.push({
+              action: 'ci_failed_rework',
+              issue_number: item.issueNumber,
+              from_status: 'In Progress',
+              to_status: 'In Progress',
+              dispatched_role: 'dev-implementer',
+              reason: `PR #${pr.number} CI failed (${checkSummary.failedNames.join(', ')})`,
+            });
+            continue;
+          }
+          recordTransitionMetricOnce({
+            rootDir,
+            repo,
+            issueNumber: item.issueNumber,
+            cp: latest,
+            fromStatus: 'In Progress',
+            toStatus: 'Code Review',
+            activeLease: null,
+            nowMs,
+          });
+          transitionProjectItem({
+            config,
+            item,
+            fromStatus: 'In Progress',
+            toStatus: 'Code Review',
+            issueNumber: item.issueNumber,
+            runner,
+            dryRun: false,
+          });
+          dispatchRoleWithPreconditions({
+            rootDir,
+            repo,
+            role: 'dev-reviewer',
+            issueNumber: item.issueNumber,
+            sprint: latest.sprint,
+            headSha: pr.headRefOid,
+            repoDir,
+            workspaceRoot,
+            runner,
+            git,
+            launcher,
+            nowMs,
+          });
+          actions.push({
+            action: 'recovered_stuck_phase',
+            issue_number: item.issueNumber,
+            from_status: 'In Progress',
+            to_status: 'Code Review',
+            dispatched_role: 'dev-reviewer',
+            reason: `PR #${pr.number} CI green; advanced to Code Review`,
+          });
+          continue;
+        }
+      }
+      dispatchRoleWithPreconditions({
+        rootDir,
+        repo,
+        role: 'dev-implementer',
+        issueNumber: item.issueNumber,
+        sprint,
+        retryCount: summary.counts.codeRejections + summary.counts.qaFailures,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      actions.push({
+        action: 'recovered_zombie_phase',
+        issue_number: item.issueNumber,
+        from_status: 'In Progress',
+        to_status: 'In Progress',
+        dispatched_role: 'dev-implementer',
+        reason: 'Reconciler ensured worktree and dispatched Dev Implementer for lease-free In Progress story',
+      });
+      continue;
+    }
+
+    if (item.status === 'Code Review') {
+      const malformedAction = handleMalformedCheckpointIfPresent({
+        rootDir,
+        repo,
+        issueNumber: item.issueNumber,
+        role: 'dev-reviewer',
+        sprint,
+        summary,
+        status: item.status,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      if (malformedAction) {
+        actions.push(malformedAction);
+        continue;
+      }
+      const pr = findLinkedPr(repo, item.issueNumber, runner);
+      if (
+        latest &&
+        (latest.result === 'code_approved' ||
+          latest.result === 'code_changes_requested' ||
+          latest.result === 'blocked')
+      ) {
+        const isStaleApproval =
+          latest.result === 'code_approved' && pr !== null && latest.head_sha !== pr.headRefOid;
+        if (!isStaleApproval) {
+          const plan = resolveCheckpointTransition(latest, summary);
+          if (plan) {
+            recordTransitionMetricOnce({
+              rootDir,
+              repo,
+              issueNumber: item.issueNumber,
+              cp: latest,
+              fromStatus: 'Code Review',
+              toStatus: plan.toStatus,
+              activeLease: null,
+              nowMs,
+            });
+            transitionProjectItem({
+              config,
+              item,
+              fromStatus: 'Code Review',
               toStatus: plan.toStatus,
               issueNumber: item.issueNumber,
               runner,
               dryRun: false,
             });
-            if (plan.dispatchedRole === 'watchdog' && plan.toStatus === 'Ready to Merge') {
-              executeReadyToMerge({
+            if (plan.addTeamSync) addIssueLabels(repo, item.issueNumber, ['team-sync'], runner);
+            if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
+              dispatchRoleWithPreconditions({
                 rootDir,
-                repo: item.repo,
-                issueNumber: item.issueNumber,
-                sprint: latest.sprint,
-                config,
-                runner,
-                launcher,
-                autoRecover: true,
-              });
-            } else if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
-              dispatchScrumRoleSession({
-                rootDir,
-                repo: item.repo,
+                repo,
                 role: plan.dispatchedRole,
                 issueNumber: item.issueNumber,
                 sprint: latest.sprint,
-                headSha: latest.head_sha,
+                headSha: pr?.headRefOid ?? latest.head_sha,
+                retryCount: summary.counts.codeRejections,
+                repoDir,
+                workspaceRoot,
                 runner,
+                git,
                 launcher,
                 nowMs,
               });
@@ -827,14 +1851,363 @@ export function reconcileProject(options: {
             actions.push({
               action: 'recovered_stuck_phase',
               issue_number: item.issueNumber,
-              from_status: item.status,
+              from_status: 'Code Review',
               to_status: plan.toStatus,
               dispatched_role: plan.dispatchedRole,
-              reason: `Reconciler recovered missed '${expectedResult}' transition`,
+              reason: `Reconciler recovered '${latest.result}' transition`,
             });
+            continue;
           }
         }
       }
+      dispatchRoleWithPreconditions({
+        rootDir,
+        repo,
+        role: 'dev-reviewer',
+        issueNumber: item.issueNumber,
+        sprint,
+        headSha: pr?.headRefOid ?? null,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      actions.push({
+        action: 'recovered_zombie_phase',
+        issue_number: item.issueNumber,
+        from_status: 'Code Review',
+        to_status: 'Code Review',
+        dispatched_role: 'dev-reviewer',
+        reason: 'Reconciler re-dispatched Dev Reviewer for lease-free Code Review story',
+      });
+      continue;
+    }
+
+    if (item.status === 'Ready to Test') {
+      const malformedAction = handleMalformedCheckpointIfPresent({
+        rootDir,
+        repo,
+        issueNumber: item.issueNumber,
+        role: 'qa-engineer',
+        sprint,
+        summary,
+        status: item.status,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      if (malformedAction) {
+        actions.push(malformedAction);
+        continue;
+      }
+      const pr = findLinkedPr(repo, item.issueNumber, runner);
+      if (
+        pr &&
+        summary.latestCodeApproved?.head_sha &&
+        pr.headRefOid !== summary.latestCodeApproved.head_sha
+      ) {
+        transitionProjectItem({
+          config,
+          item,
+          fromStatus: 'Ready to Test',
+          toStatus: 'Code Review',
+          issueNumber: item.issueNumber,
+          runner,
+          dryRun: false,
+        });
+        dispatchRoleWithPreconditions({
+          rootDir,
+          repo,
+          role: 'dev-reviewer',
+          issueNumber: item.issueNumber,
+          sprint,
+          headSha: pr.headRefOid,
+          repoDir,
+          workspaceRoot,
+          runner,
+          git,
+          launcher,
+          nowMs,
+        });
+        actions.push({
+          action: 'sha_pin_invalidated',
+          issue_number: item.issueNumber,
+          from_status: 'Ready to Test',
+          to_status: 'Code Review',
+          dispatched_role: 'dev-reviewer',
+          reason: `PR head ${pr.headRefOid} drifted from code_approved SHA; reverted to Code Review`,
+        });
+        continue;
+      }
+      if (
+        latest &&
+        (latest.result === 'qa_passed' ||
+          latest.result === 'qa_failed' ||
+          latest.result === 'blocked')
+      ) {
+        const isStaleQa =
+          latest.result === 'qa_passed' && pr !== null && latest.head_sha !== pr.headRefOid;
+        if (!isStaleQa) {
+          const plan = resolveCheckpointTransition(latest, summary);
+          if (plan) {
+            recordTransitionMetricOnce({
+              rootDir,
+              repo,
+              issueNumber: item.issueNumber,
+              cp: latest,
+              fromStatus: 'Ready to Test',
+              toStatus: plan.toStatus,
+              activeLease: null,
+              nowMs,
+            });
+            transitionProjectItem({
+              config,
+              item,
+              fromStatus: 'Ready to Test',
+              toStatus: plan.toStatus,
+              issueNumber: item.issueNumber,
+              runner,
+              dryRun: false,
+            });
+            if (plan.addTeamSync) addIssueLabels(repo, item.issueNumber, ['team-sync'], runner);
+            if (plan.dispatchedRole === 'watchdog' && plan.toStatus === 'Ready to Merge') {
+              executeReadyToMerge({
+                rootDir,
+                repo,
+                issueNumber: item.issueNumber,
+                sprint: latest.sprint,
+                repoDir,
+                workspaceRoot,
+                config,
+                runner,
+                git,
+                launcher,
+                autoRecover: true,
+              });
+            } else if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
+              dispatchRoleWithPreconditions({
+                rootDir,
+                repo,
+                role: plan.dispatchedRole,
+                issueNumber: item.issueNumber,
+                sprint: latest.sprint,
+                headSha: pr?.headRefOid ?? latest.head_sha,
+                retryCount: summary.counts.qaFailures,
+                repoDir,
+                workspaceRoot,
+                runner,
+                git,
+                launcher,
+                nowMs,
+              });
+            }
+            actions.push({
+              action: 'recovered_stuck_phase',
+              issue_number: item.issueNumber,
+              from_status: 'Ready to Test',
+              to_status: plan.toStatus,
+              dispatched_role: plan.dispatchedRole,
+              reason: `Reconciler recovered '${latest.result}' transition`,
+            });
+            continue;
+          }
+        }
+      }
+      const qaLaunch = dispatchRoleWithPreconditions({
+        rootDir,
+        repo,
+        role: 'qa-engineer',
+        issueNumber: item.issueNumber,
+        sprint,
+        headSha: pr?.headRefOid ?? null,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      actions.push({
+        action: qaLaunch.dispatched ? 'recovered_zombie_phase' : 'qa_docker_queued',
+        issue_number: item.issueNumber,
+        from_status: 'Ready to Test',
+        to_status: 'Ready to Test',
+        dispatched_role: qaLaunch.dispatched ? 'qa-engineer' : undefined,
+        reason: qaLaunch.dispatched
+          ? 'Reconciler created QA worktree and dispatched QA Engineer'
+          : qaLaunch.reason,
+      });
+      continue;
+    }
+
+    if (item.status === 'Ready to Merge') {
+      const pr = findLinkedPr(repo, item.issueNumber, runner);
+      if (
+        pr &&
+        ((summary.latestQaPassed?.head_sha && pr.headRefOid !== summary.latestQaPassed.head_sha) ||
+          (summary.latestCodeApproved?.head_sha && pr.headRefOid !== summary.latestCodeApproved.head_sha))
+      ) {
+        transitionProjectItem({
+          config,
+          item,
+          fromStatus: 'Ready to Merge',
+          toStatus: 'Code Review',
+          issueNumber: item.issueNumber,
+          runner,
+          dryRun: false,
+        });
+        dispatchRoleWithPreconditions({
+          rootDir,
+          repo,
+          role: 'dev-reviewer',
+          issueNumber: item.issueNumber,
+          sprint,
+          headSha: pr.headRefOid,
+          repoDir,
+          workspaceRoot,
+          runner,
+          git,
+          launcher,
+          nowMs,
+        });
+        actions.push({
+          action: 'sha_pin_invalidated',
+          issue_number: item.issueNumber,
+          from_status: 'Ready to Merge',
+          to_status: 'Code Review',
+          dispatched_role: 'dev-reviewer',
+          reason: `PR head ${pr.headRefOid} drifted from verified SHA; reverted to Code Review`,
+        });
+        continue;
+      }
+      const mergeRes = executeReadyToMerge({
+        rootDir,
+        repo,
+        issueNumber: item.issueNumber,
+        sprint,
+        repoDir,
+        workspaceRoot,
+        config,
+        runner,
+        git,
+        launcher,
+        autoRecover: true,
+      });
+      actions.push({
+        action: mergeRes.merged ? 'auto_merged' : 'dod_blocked_diagnosed',
+        issue_number: item.issueNumber,
+        from_status: 'Ready to Merge',
+        to_status: mergeRes.merged ? 'Done' : undefined,
+        reason: mergeRes.reason,
+        validation_issues: mergeRes.validation_issues,
+      });
+      if (mergeRes.merged) {
+        doneIssues.add(item.issueNumber);
+        inFlightIssues.delete(item.issueNumber);
+      }
+      continue;
+    }
+
+    if (item.status === 'Blocked') {
+      const issue = getIssue(repo, item.issueNumber, runner);
+      if (issue.labels.includes('needs-customer') && !issue.labels.includes('team-sync')) {
+        continue;
+      }
+      if (
+        latest &&
+        (latest.result === 'sync_resolved' ||
+          latest.result === 'sync_response' ||
+          latest.result === 'sync_unresolved')
+      ) {
+        const plan = resolveCheckpointTransition(latest, summary);
+        if (plan) {
+          recordTransitionMetricOnce({
+            rootDir,
+            repo,
+            issueNumber: item.issueNumber,
+            cp: latest,
+            fromStatus: 'Blocked',
+            toStatus: plan.toStatus,
+            activeLease: null,
+            nowMs,
+          });
+          if (plan.toStatus !== 'Blocked') {
+            transitionProjectItem({
+              config,
+              item,
+              fromStatus: 'Blocked',
+              toStatus: plan.toStatus,
+              issueNumber: item.issueNumber,
+              runner,
+              dryRun: false,
+            });
+          }
+          if (plan.removeTeamSync) {
+            try {
+              removeIssueLabel(repo, item.issueNumber, 'team-sync', runner);
+            } catch {
+              // ignore missing label
+            }
+          }
+          if (plan.addCarryover) {
+            addIssueLabels(repo, item.issueNumber, ['sprint-carryover'], runner);
+            removeIssueWorktree({ repoDir, workspaceRoot, issueNumber: item.issueNumber, kind: 'impl', git });
+            removeIssueWorktree({ repoDir, workspaceRoot, issueNumber: item.issueNumber, kind: 'qa', git });
+            inFlightIssues.delete(item.issueNumber);
+          }
+          if (plan.dispatchedRole && plan.dispatchedRole !== 'watchdog') {
+            dispatchRoleWithPreconditions({
+              rootDir,
+              repo,
+              role: plan.dispatchedRole,
+              issueNumber: item.issueNumber,
+              sprint: latest.sprint,
+              repoDir,
+              workspaceRoot,
+              runner,
+              git,
+              launcher,
+              nowMs,
+            });
+          }
+          actions.push({
+            action: 'team_sync_progressed',
+            issue_number: item.issueNumber,
+            from_status: 'Blocked',
+            to_status: plan.toStatus,
+            dispatched_role: plan.dispatchedRole,
+            reason: plan.reason,
+          });
+          continue;
+        }
+      }
+      const targetRole = latest?.sync_target_role ?? 'po';
+      dispatchRoleWithPreconditions({
+        rootDir,
+        repo,
+        role: targetRole,
+        issueNumber: item.issueNumber,
+        sprint,
+        repoDir,
+        workspaceRoot,
+        runner,
+        git,
+        launcher,
+        nowMs,
+      });
+      actions.push({
+        action: 'team_sync_dispatched',
+        issue_number: item.issueNumber,
+        from_status: 'Blocked',
+        to_status: 'Blocked',
+        dispatched_role: targetRole,
+        reason: `Dispatched '${targetRole}' for Team Sync on Blocked issue`,
+      });
     }
   }
 
@@ -891,13 +2264,16 @@ export function reconcileProject(options: {
             updateProjectItemIteration(config, itemId, activeIter.id, runner);
           }
           const sprintName = existing?.iteration ?? activeIter?.title ?? defaultSprint;
-          dispatchScrumRoleSession({
+          dispatchRoleWithPreconditions({
             rootDir,
             repo: targetRepo,
             role: 'po',
             issueNumber: candidate.number,
             sprint: sprintName,
+            repoDir,
+            workspaceRoot,
             runner,
+            git,
             launcher,
             nowMs,
           });
@@ -1082,6 +2458,7 @@ export function dispatchScrumRoleSession(options: {
   sprint: string;
   headSha?: string | null;
   worktreePath?: string | null;
+  prSummary?: string | null;
   retryCount?: number;
   runner?: GhRunner;
   launcher?: SessionLauncher;
@@ -1102,6 +2479,7 @@ export function dispatchScrumRoleSession(options: {
     sprint,
     headSha = null,
     worktreePath = null,
+    prSummary = null,
     retryCount = 0,
     runner = defaultGhRunner,
     launcher = createDefaultSessionLauncher(rootDir),
@@ -1144,6 +2522,7 @@ export function dispatchScrumRoleSession(options: {
       sprint,
       headSha,
       worktreePath,
+      prSummary,
       retryCount,
       runId,
     });
@@ -1197,7 +2576,7 @@ export function executeReadyToMerge(options: {
     rootDir,
     repo,
     issueNumber,
-    sprint = '26.12.C',
+    sprint = computeCurrentSprintId(),
     repoDir = 'C:\\projects\\ferry',
     workspaceRoot = 'C:\\projects',
     config = FERRY_PROJECT_CONFIG,
@@ -1210,6 +2589,23 @@ export function executeReadyToMerge(options: {
 
   const validationIssues = validateIssueDoDFromGitHub({ repo, issueNumber, runner });
   if (validationIssues.length > 0) {
+    const pr = findLinkedPr(repo, issueNumber, runner);
+    if (
+      validationIssues.length === 1 &&
+      validationIssues[0]?.code === 'DOD-5' &&
+      pr
+    ) {
+      const checkSummary = classifyPrChecks(getPrChecks(repo, pr.number, runner));
+      if (checkSummary.status === 'pending' || checkSummary.status === 'none') {
+        return {
+          merged: false,
+          pr_number: pr.number,
+          validation_issues: validationIssues,
+          reason: `Waiting for in-progress CI checks on PR #${pr.number}`,
+        };
+      }
+    }
+
     const failedCodes = validationIssues.map((i) => i.code);
     const recoveryRole = pickRecoveryRoleForDod(validationIssues);
     const summary = `DoD failed (${failedCodes.join(', ')})`;
@@ -1224,7 +2620,6 @@ export function executeReadyToMerge(options: {
         summary,
       });
 
-      const pr = findLinkedPr(repo, issueNumber, runner);
       const diagKey = `gate-diag:${repo}#${issueNumber}:ReadyToMerge:${failedCodes.join(',')}:${pr?.headRefOid ?? 'none'}`;
       if (recordProcessedEvent(rootDir, diagKey)) {
         const lines = validationIssues.map((v) => `- **${v.code}:** ${v.message} (Fix: ${v.fixHint})`);
@@ -1240,14 +2635,17 @@ export function executeReadyToMerge(options: {
       }
 
       if (autoRecover) {
-        dispatchScrumRoleSession({
+        dispatchRoleWithPreconditions({
           rootDir,
           repo,
           role: recoveryRole,
           issueNumber,
           sprint,
           headSha: pr?.headRefOid ?? null,
+          repoDir,
+          workspaceRoot,
           runner,
+          git,
           launcher,
         });
       }
@@ -1581,4 +2979,195 @@ export function summarizeSprintRetroMetrics(
   }
 
   return highlights;
+}
+
+export function buildSprintRetroData(options: {
+  rootDir: string;
+  sprint: string;
+  targetRepo?: string;
+  config?: ProjectV2Config;
+  runner?: GhRunner;
+  offline?: boolean;
+  sinceMs?: number;
+}): {
+  shipped: Array<{ issue: number; title: string; pr: number }>;
+  carriedOver: Array<{ issue: number; title: string; reason: string }>;
+  needsCustomer: Array<{ issue: number; title: string }>;
+  ledgerStats: { totalEvents: number; retries: number; blocked: number; timeouts: number };
+  retroHighlights: string[];
+} {
+  const {
+    rootDir,
+    sprint,
+    targetRepo = 'ThienNg65/ferry',
+    config = FERRY_PROJECT_CONFIG,
+    runner = defaultGhRunner,
+    offline = false,
+    sinceMs = Date.now() - 7 * 86_400_000,
+  } = options;
+
+  const shipped: Array<{ issue: number; title: string; pr: number }> = [];
+  const carriedOver: Array<{ issue: number; title: string; reason: string }> = [];
+  const needsCustomer: Array<{ issue: number; title: string }> = [];
+
+  if (!offline) {
+    try {
+      const items = listProjectItems(config, runner).filter(
+        (i) => (!i.repo || i.repo === targetRepo) && i.iteration === sprint,
+      );
+      for (const item of items) {
+        const repo = item.repo || targetRepo;
+        let title = `Issue #${item.issueNumber}`;
+        let labels: string[] = [];
+        try {
+          const iss = getIssue(repo, item.issueNumber, runner);
+          title = iss.title;
+          labels = iss.labels;
+        } catch {
+          // use fallback title
+        }
+        if (item.status === 'Done') {
+          let prNum = 0;
+          try {
+            const doneFile = path.join(resolveRuntimeDir(rootDir), 'done-issues', `issue-${item.issueNumber}.json`);
+            if (fs.existsSync(doneFile)) {
+              const parsed = JSON.parse(fs.readFileSync(doneFile, 'utf8')) as { pr_number?: number };
+              if (typeof parsed.pr_number === 'number') prNum = parsed.pr_number;
+            }
+          } catch {
+            prNum = 0;
+          }
+          shipped.push({ issue: item.issueNumber, title, pr: prNum });
+        } else if (labels.includes('needs-customer')) {
+          needsCustomer.push({ issue: item.issueNumber, title });
+        } else if (item.status && item.status !== 'Backlog') {
+          carriedOver.push({ issue: item.issueNumber, title, reason: `Incomplete at sprint end (${item.status})` });
+        }
+      }
+    } catch {
+      // ignore GitHub read errors during offline/fallback retro
+    }
+  }
+
+  const phaseMetrics = readPhaseMetrics(rootDir, { sinceMs });
+  const gateFailures = readGateFailures(rootDir, sinceMs);
+  const retries = phaseMetrics.filter(
+    (m) =>
+      m.outcome === 'plan_changes_requested' ||
+      m.outcome === 'code_changes_requested' ||
+      m.outcome === 'qa_failed' ||
+      m.rework_round > 0,
+  ).length;
+  const blocked = phaseMetrics.filter((m) => m.outcome === 'blocked').length;
+  const retroHighlights = summarizeSprintRetroMetrics(phaseMetrics, gateFailures);
+
+  return {
+    shipped,
+    carriedOver,
+    needsCustomer,
+    ledgerStats: {
+      totalEvents: phaseMetrics.length,
+      retries,
+      blocked,
+      timeouts: 0,
+    },
+    retroHighlights,
+  };
+}
+
+export function closeSprint(options: {
+  rootDir: string;
+  sprint?: string;
+  dates?: string;
+  targetRepo?: string;
+  repoDir?: string;
+  workspaceRoot?: string;
+  config?: ProjectV2Config;
+  runner?: GhRunner;
+  git?: GitRunner;
+  dryRun?: boolean;
+}): {
+  sprint: string;
+  carried_over: number[];
+  needs_customer: number[];
+  shipped: number[];
+  wiki: ReturnType<typeof generateSprintWikiArtifacts>;
+} {
+  const {
+    rootDir,
+    sprint = computeCurrentSprintId(),
+    dates = 'TBD',
+    targetRepo = 'ThienNg65/ferry',
+    repoDir = 'C:\\projects\\ferry',
+    workspaceRoot = 'C:\\projects',
+    config = FERRY_PROJECT_CONFIG,
+    runner = defaultGhRunner,
+    git = defaultGitRunner,
+    dryRun = false,
+  } = options;
+
+  const items = listProjectItems(config, runner).filter(
+    (i) => (!i.repo || i.repo === targetRepo) && i.iteration === sprint,
+  );
+  const carriedOverNums: number[] = [];
+  const needsCustomerNums: number[] = [];
+  const shippedNums: number[] = [];
+
+  for (const item of items) {
+    if (!item.status || item.status === 'Backlog') continue;
+    if (item.status === 'Done') {
+      shippedNums.push(item.issueNumber);
+      continue;
+    }
+    const repo = item.repo || targetRepo;
+    const iss = getIssue(repo, item.issueNumber, runner);
+    if (iss.labels.includes('needs-customer')) {
+      needsCustomerNums.push(item.issueNumber);
+      continue;
+    }
+    carriedOverNums.push(item.issueNumber);
+    if (!dryRun) {
+      addIssueLabels(repo, item.issueNumber, ['sprint-carryover'], runner);
+      transitionProjectItem({
+        config,
+        item,
+        fromStatus: item.status,
+        toStatus: 'Backlog',
+        issueNumber: item.issueNumber,
+        runner,
+        dryRun: false,
+      });
+      removeIssueWorktree({ repoDir, workspaceRoot, issueNumber: item.issueNumber, kind: 'impl', git });
+      removeIssueWorktree({ repoDir, workspaceRoot, issueNumber: item.issueNumber, kind: 'qa', git });
+      const activeLease = readIssueLease(rootDir, item.issueNumber);
+      if (activeLease) releaseIssueLease(rootDir, item.issueNumber, activeLease.run_id);
+    }
+  }
+
+  const retroData = buildSprintRetroData({
+    rootDir,
+    sprint,
+    targetRepo,
+    config,
+    runner,
+  });
+  const wiki = generateSprintWikiArtifacts({
+    rootDir,
+    sprint,
+    dates,
+    shipped: retroData.shipped,
+    carriedOver: retroData.carriedOver,
+    needsCustomer: retroData.needsCustomer,
+    ledgerStats: retroData.ledgerStats,
+    retroHighlights: retroData.retroHighlights,
+    dryRun,
+  });
+
+  return {
+    sprint,
+    carried_over: carriedOverNums,
+    needs_customer: needsCustomerNums,
+    shipped: shippedNums,
+    wiki,
+  };
 }

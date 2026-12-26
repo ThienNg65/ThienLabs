@@ -39,6 +39,11 @@ updated_at: "2026-12-21"
 ## Actions
 - Scan backlog and prioritize roughly 10 stories per sprint (`sprint-carryover` and high-severity `bug` issues first).
 - Author or refine `Story & Context` (`User Value`, `Context / References`, `Out of Scope`) and binary, testable `Acceptance Criteria` (`AC-1`, `AC-2`, ...) in the GitHub Issue body so `DOR-1..5` pass.
+  - Exact required `thienlabs-section:story` bullet keys for `DOR-1` and `DOR-3`:
+    - `- **Sprint:** \`<YY.MM.X>\``
+    - `- **Target Repo:** \`ThienNg65/ferry\``
+    - `- **User Value:** <non-empty user value>`
+    - `- **Out of Scope:** <non-empty exclusions>`
 - Assign groomed stories to the active Sprint `Iteration` (`YY.MM.[A|B|C|D|E]`).
 - Pull 2-3 additional DoR-ready stories when an active sprint empties with at least 24 hours remaining.
 - Respond to `Blocked / Team Sync` requests (`sync_response` / `sync_resolved`) to resolve AC ambiguity or scope tradeoffs.

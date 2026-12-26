@@ -163,10 +163,10 @@ export const ROLE_ALLOWED_PHASES: Record<ScrumRole, readonly string[]> = {
 };
 
 export const ROLE_ALLOWED_RESULTS: Record<ScrumRole, readonly string[]> = {
-  po: ['po_groomed', 'sync_response', 'sync_resolved'],
+  po: ['po_groomed', 'sync_response', 'sync_resolved', 'sync_unresolved'],
   watchdog: ['dispatched', 'timeout_recovered', 'merged', 'deferred', 'escalated_customer'],
-  'dev-planner': ['plan_submitted', 'blocked', 'sync_response', 'sync_resolved'],
-  'dev-implementer': ['pr_ready', 'blocked', 'sync_response', 'sync_resolved'],
+  'dev-planner': ['plan_submitted', 'blocked', 'sync_response', 'sync_resolved', 'sync_unresolved'],
+  'dev-implementer': ['pr_ready', 'blocked', 'sync_response', 'sync_resolved', 'sync_unresolved'],
   'dev-reviewer': [
     'plan_approved',
     'plan_changes_requested',
@@ -175,9 +175,31 @@ export const ROLE_ALLOWED_RESULTS: Record<ScrumRole, readonly string[]> = {
     'blocked',
     'sync_response',
     'sync_resolved',
+    'sync_unresolved',
   ],
-  'qa-engineer': ['qa_passed', 'qa_failed', 'blocked', 'sync_response', 'sync_resolved'],
+  'qa-engineer': ['qa_passed', 'qa_failed', 'blocked', 'sync_response', 'sync_resolved', 'sync_unresolved'],
 };
+
+export interface ConversationLiveness {
+  runState: string;
+  exists: boolean;
+  updateTime?: string;
+}
+
+export function computeCurrentSprintId(nowMs = Date.now()): string {
+  const vnMs = nowMs + 7 * 3_600_000;
+  const vnDate = new Date(vnMs);
+  const utcDay = vnDate.getUTCDay();
+  const daysSinceMonday = utcDay === 0 ? 6 : utcDay - 1;
+  const monday = new Date(vnMs - daysSinceMonday * 86_400_000);
+  const year = monday.getUTCFullYear() % 100;
+  const month = monday.getUTCMonth() + 1;
+  const mondayDate = monday.getUTCDate();
+  const letters = ['A', 'B', 'C', 'D', 'E'] as const;
+  const idx = Math.min(4, Math.max(0, Math.floor((mondayDate - 1) / 7)));
+  const letter = letters[idx] ?? 'A';
+  return `${String(year).padStart(2, '0')}.${String(month).padStart(2, '0')}.${letter}`;
+}
 
 export interface IssueCheckpoint {
   schema_version: 1;

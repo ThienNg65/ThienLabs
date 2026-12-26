@@ -1,8 +1,6 @@
 name: Daily Ferry Quality Audit Queue
 
 on:
-  schedule:
-    - cron: "0 1 * * *" # 08:00 Asia/Ho_Chi_Minh
   workflow_dispatch:
 
 permissions:

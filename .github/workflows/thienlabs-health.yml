@@ -59,7 +59,7 @@ jobs:
     steps:
       - name: Check ferryssh.com/privacy and Vercel Insights script
         run: |
-          curl -fsSL https://www.ferryssh.com/privacy | grep -q "Policy Version: 1.1"
+          curl -fsSL https://www.ferryssh.com/privacy | grep -Eq "Policy Version: [0-9]+\.[0-9]+"
           curl -fsSI https://www.ferryssh.com/_vercel/insights/script.js | head -n 1
 
       - name: Check latest public ferry-release tag

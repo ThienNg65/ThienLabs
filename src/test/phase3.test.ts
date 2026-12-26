@@ -11,12 +11,14 @@ import {
 import type { GhRunner } from '../github.js';
 import {
   acquireIssueLease,
+  acquireQaDockerMutex,
   collectLocalTranscriptMetrics,
   readGateFailures,
   readIssueLease,
   readPhaseMetrics,
   recordPhaseMetric,
   releaseIssueLease,
+  releaseQaDockerMutex,
 } from '../ledger.js';
 import { computePlanHash } from '../parser.js';
 import { validateRepo } from '../validate.js';
@@ -356,12 +358,14 @@ ${planText}
         },
       };
 
+      const git: GitRunner = { exec: () => '' };
       const launcher = new DryRunLauncher();
       const firstFail = executeReadyToMerge({
         rootDir: tmp,
         repo: 'ThienNg65/ferry',
         issueNumber: 42,
         runner,
+        git,
         launcher,
         autoRecover: true,
       });
@@ -383,7 +387,7 @@ ${planText}
       });
       assert.equal(postedComments.length, 1);
 
-      const rec = reconcileProject({ rootDir: tmp, runner, launcher, autoDispatch: true });
+      const rec = reconcileProject({ rootDir: tmp, runner, git, launcher, autoDispatch: true });
       assert.ok(rec.actions.some((a) => a.action === 'recovered_stuck_phase' && a.to_status === 'Ready to Test'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -610,6 +614,7 @@ ${planText}
         },
       };
 
+      const git: GitRunner = { exec: () => '' };
       const res = handleScrumEvent({
         rootDir: tmp,
         payload: {
@@ -624,6 +629,7 @@ ${planText}
           occurred_at: commentAt,
         },
         runner,
+        git,
         launcher: new DryRunLauncher(),
         autoDispatch: true,
       });
@@ -642,7 +648,7 @@ ${planText}
         head_sha: HEAD_SHA,
       });
 
-      const rec = reconcileProject({ rootDir: tmp, runner, launcher: new DryRunLauncher(), autoDispatch: true });
+      const rec = reconcileProject({ rootDir: tmp, runner, git, launcher: new DryRunLauncher(), autoDispatch: true });
       assert.ok(rec.actions.some((a) => a.issue_number === 42 && a.action === 'dod_blocked_diagnosed'));
       assert.notEqual(readIssueLease(tmp, 42)?.run_id, 'run-qa-stale-2');
     } finally {
@@ -855,6 +861,154 @@ ${planText}
       assert.equal(passRes.action, 'transitioned');
       assert.deepEqual(statusTransitions, ['optionId=opt-sr', 'optionId=opt-plan']);
       assert.equal(launcher.launched[1]?.role, 'dev-planner');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers zombie In Progress, malformed checkpoints, CI-pending waits, QA worktrees, and transactional rollback', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thienlabs-p3-reconcile-full-'));
+    try {
+      fs.cpSync(path.join(process.cwd(), 'organization'), path.join(tmp, 'organization'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'agents'), path.join(tmp, 'agents'), { recursive: true });
+      fs.cpSync(path.join(process.cwd(), 'projects', 'ferry'), path.join(tmp, 'projects', 'ferry'), { recursive: true });
+
+      const statusMutations: string[] = [];
+      const commentsPosted: string[] = [];
+      let checkState = 'PENDING';
+      const runner: GhRunner = {
+        exec(args: string[]): string {
+          const cmd = args.slice(0, 2).join(' ');
+          if (cmd === 'project item-list') {
+            return JSON.stringify({
+              items: [
+                { id: 'i525', status: 'In Progress', iteration: { title: '26.12.C' }, content: { number: 525, repository: 'ThienNg65/ferry' } },
+                { id: 'i526', status: 'Ready to Test', iteration: { title: '26.12.C' }, content: { number: 526, repository: 'ThienNg65/ferry' } },
+                { id: 'i527', status: 'Planning', iteration: { title: '26.12.C' }, content: { number: 527, repository: 'ThienNg65/ferry' } },
+              ],
+            });
+          }
+          if (cmd === 'project field-list') {
+            return JSON.stringify({
+              fields: [
+                {
+                  id: 'PVTSSF_lAHOBrF1Mc4BrS04zhpmMI0',
+                  name: 'Status',
+                  options: [
+                    { id: 'opt-ip', name: 'In Progress' },
+                    { id: 'opt-cr', name: 'Code Review' },
+                  ],
+                },
+              ],
+            });
+          }
+          if (cmd === 'api graphql') {
+            statusMutations.push(args.join(' '));
+            return '{}';
+          }
+          if (cmd === 'issue view') {
+            return JSON.stringify({ number: 525, title: 'Fix', body: '', state: 'OPEN', labels: [], updatedAt: '' });
+          }
+          if (cmd === 'issue comment') {
+            const bIdx = args.indexOf('--body');
+            if (bIdx >= 0 && args[bIdx + 1]) commentsPosted.push(args[bIdx + 1]!);
+            return '';
+          }
+          if (args[0] === 'api' && args[1]?.includes('/comments')) {
+            if (args[1].includes('/525/')) {
+              return JSON.stringify([
+                {
+                  id: 10,
+                  user: { login: 'ThienNg65' },
+                  created_at: '',
+                  body: `<!-- thienlabs-checkpoint:v1 -->\n\`\`\`yaml\nschema_version: 1\nevent_id: "e525"\nissue_number: 525\nsprint: "26.12.C"\nrole: "dev-implementer"\nphase: "implementation"\nresult: "pr_ready"\npr_number: 600\nhead_sha: "${HEAD_SHA}"\nplan_hash: null\nretry_count: 0\nsync_target_role: null\nresume_status: null\nevidence:\n  - "PR opened"\nnext_action: "review"\n\`\`\``,
+                },
+              ]);
+            }
+            if (args[1].includes('/527/')) {
+              return JSON.stringify([
+                {
+                  id: 20,
+                  user: { login: 'ThienNg65' },
+                  created_at: '',
+                  body: '<!-- thienlabs-checkpoint:v1 -->\n```yaml\n: invalid: [yaml\n```',
+                },
+              ]);
+            }
+            return '[]';
+          }
+          if (cmd === 'pr list') {
+            return JSON.stringify([
+              {
+                number: 600,
+                state: 'OPEN',
+                isDraft: false,
+                baseRefName: 'main',
+                mergeable: 'MERGEABLE',
+                headRefOid: HEAD_SHA,
+                headRefName: 'scrum/issue-525-fix',
+                body: 'Closes #525',
+                title: 'fix: test',
+              },
+            ]);
+          }
+          if (cmd === 'pr checks') {
+            return JSON.stringify([{ name: 'checks', state: checkState }]);
+          }
+          return '{}';
+        },
+      };
+
+      const git: GitRunner = {
+        exec(args: string[]): string {
+          if (args.includes('--abbrev-ref')) return 'main';
+          return '';
+        },
+      };
+
+      assert.equal(acquireQaDockerMutex(tmp, 'other-qa', process.pid, 25), true);
+      const launcher = new DryRunLauncher();
+      const rec1 = reconcileProject({ rootDir: tmp, runner, git, launcher, autoDispatch: true });
+
+      assert.ok(rec1.actions.some((a) => a.issue_number === 525 && a.action === 'waiting_for_ci'));
+      assert.ok(rec1.actions.some((a) => a.issue_number === 526 && a.action === 'qa_docker_queued'));
+      assert.ok(rec1.actions.some((a) => a.issue_number === 527 && a.action === 'recovered_malformed_checkpoint'));
+      assert.equal(commentsPosted.length, 1);
+      assert.ok(commentsPosted[0]?.includes('Watchdog Checkpoint Parse Error'));
+
+      releaseQaDockerMutex(tmp, 'other-qa');
+      checkState = 'SUCCESS';
+      const rec2 = reconcileProject({ rootDir: tmp, runner, git, launcher, autoDispatch: true });
+      assert.ok(rec2.actions.some((a) => a.issue_number === 525 && a.to_status === 'Code Review'));
+      const qaEnv = launcher.launched.find((e) => e.issue_number === 526 && e.role === 'qa-engineer');
+      assert.ok(qaEnv?.worktree_path?.endsWith(path.join('ferry-worktrees', 'qa-issue-526')));
+
+      const failGit: GitRunner = {
+        exec(args: string[]): string {
+          if (args.includes('fetch')) throw new Error('git dubious ownership');
+          return '';
+        },
+      };
+      const rtiRunner: GhRunner = {
+        exec(args: string[]): string {
+          const cmd = args.slice(0, 2).join(' ');
+          if (cmd === 'project item-list') {
+            return JSON.stringify({
+              items: [{ id: 'i528', status: 'Ready to Implement', iteration: { title: '26.12.C' }, content: { number: 528, repository: 'ThienNg65/ferry' } }],
+            });
+          }
+          if (cmd === 'api graphql') {
+            statusMutations.push('SHOULD_NOT_HAPPEN');
+            return '{}';
+          }
+          return '{}';
+        },
+      };
+      const beforeMutCount = statusMutations.length;
+      assert.throws(() =>
+        reconcileProject({ rootDir: tmp, runner: rtiRunner, git: failGit, launcher, autoDispatch: true }),
+      );
+      assert.equal(statusMutations.length, beforeMutCount);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

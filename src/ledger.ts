@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   AgentContract,
+  ConversationLiveness,
   ExecutionResult,
   FailureClass,
   IssueLease,
@@ -472,11 +473,21 @@ export function releaseIssueLease(rootDir: string, issueNumber: number, runId: s
   }
 }
 
-export function reapExpiredLeases(
+export function reapStaleLeases(
   rootDir: string,
-  nowMs: number = Date.now(),
-  isPidAlive?: (pid: number) => boolean,
+  options: {
+    nowMs?: number;
+    isPidAlive?: (pid: number) => boolean;
+    liveConversations?: Record<string, ConversationLiveness>;
+    minIdleGraceMs?: number;
+  } = {},
 ): IssueLease[] {
+  const {
+    nowMs = Date.now(),
+    isPidAlive,
+    liveConversations,
+    minIdleGraceMs = 60_000,
+  } = options;
   const locksDir = path.join(resolveRuntimeDir(rootDir), 'locks');
   if (!fs.existsSync(locksDir)) return [];
   const reaped: IssueLease[] = [];
@@ -493,7 +504,18 @@ export function reapExpiredLeases(
     const expiresMs = Date.parse(lease.lease_expires_at);
     const expired = Number.isFinite(expiresMs) && nowMs > expiresMs;
     const deadPid = isPidAlive !== undefined && !isPidAlive(lease.pid);
-    if (expired || deadPid) {
+    let idleConversation = false;
+    if (liveConversations && lease.conversation_id) {
+      const acquiredMs = Date.parse(lease.acquired_at);
+      const pastGrace = !Number.isFinite(acquiredMs) || nowMs - acquiredMs >= minIdleGraceMs;
+      if (pastGrace) {
+        const live = liveConversations[lease.conversation_id];
+        if (!live || !live.exists || live.runState === 'RUN_STATE_IDLE') {
+          idleConversation = true;
+        }
+      }
+    }
+    if (expired || deadPid || idleConversation) {
       try {
         fs.unlinkSync(lockPath);
         reaped.push(lease);
@@ -506,6 +528,14 @@ export function reapExpiredLeases(
   return reaped;
 }
 
+export function reapExpiredLeases(
+  rootDir: string,
+  nowMs: number = Date.now(),
+  isPidAlive?: (pid: number) => boolean,
+): IssueLease[] {
+  return reapStaleLeases(rootDir, { nowMs, isPidAlive });
+}
+
 interface QaDockerMutexRecord {
   run_id: string;
   pid: number;
@@ -515,6 +545,21 @@ interface QaDockerMutexRecord {
 
 function getQaDockerMutexPath(rootDir: string): string {
   return path.join(resolveRuntimeDir(rootDir), 'locks', 'qa-docker.lock.json');
+}
+
+export function isQaDockerMutexBusy(rootDir: string, nowMs: number = Date.now()): boolean {
+  const mutexPath = getQaDockerMutexPath(rootDir);
+  if (!fs.existsSync(mutexPath)) return false;
+  try {
+    const existing = JSON.parse(fs.readFileSync(mutexPath, 'utf8')) as QaDockerMutexRecord;
+    const expiresMs = Date.parse(existing.expires_at);
+    if (Number.isFinite(expiresMs) && nowMs > expiresMs) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function acquireQaDockerMutex(
@@ -754,16 +799,31 @@ export function collectLocalTranscriptMetrics(conversationId: string): {
   }
   try {
     const raw = fs.readFileSync(transcriptPath, 'utf8');
-    const estTokens = Math.round(Buffer.byteLength(raw, 'utf8') / 4);
+    let measuredTokens = 0;
     let toolCalls = 0;
     for (const line of raw.split(/\r?\n/)) {
       const entry = line.trim();
       if (!entry) continue;
-      const matches = entry.match(/"toolCalls"\s*:|"tool_calls"\s*:|"type"\s*:\s*"tool_call"/g);
-      if (matches) {
-        toolCalls += matches.length;
+      try {
+        const obj = JSON.parse(entry) as Record<string, unknown>;
+        if (obj.type === 'PLANNER_RESPONSE') {
+          const inTok = typeof obj.input_tokens === 'number' ? obj.input_tokens : 0;
+          const outTok = typeof obj.output_tokens === 'number' ? obj.output_tokens : 0;
+          measuredTokens += inTok + outTok;
+          if (Array.isArray(obj.tool_calls)) {
+            toolCalls += obj.tool_calls.length;
+          }
+        } else if (obj.toolCalls !== undefined || obj.type === 'tool_call') {
+          toolCalls += 1;
+        }
+      } catch {
+        const matches = entry.match(/"toolCalls"\s*:|"tool_calls"\s*:|"type"\s*:\s*"tool_call"/g);
+        if (matches) {
+          toolCalls += matches.length;
+        }
       }
     }
+    const estTokens = measuredTokens > 0 ? measuredTokens : Math.round(Buffer.byteLength(raw, 'utf8') / 4);
     return { toolCalls, estTokens };
   } catch {
     return { toolCalls: 0, estTokens: 0 };
