@@ -32,6 +32,9 @@ const SRC_LAYERS: Record<string, number> = {
   'dispatch.ts': 3,
   'watchdog.ts': 4,
   'cli.ts': 5,
+  'controller.ts': 5,
+  'controller-worker.ts': 6,
+  'server.ts': 6,
 };
 
 function formatIssue(issue: ValidationIssue): string {

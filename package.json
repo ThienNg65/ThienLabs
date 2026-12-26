@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test dist/test/*.test.js",
     "validate": "npm run build && node dist/cli.js validate",
-    "simulate": "npm run build && node dist/cli.js simulate"
+    "simulate": "npm run build && node dist/cli.js simulate",
+    "server": "npm run build && node dist/server.js"
   },
   "dependencies": {
     "yaml": "^2.7.0"

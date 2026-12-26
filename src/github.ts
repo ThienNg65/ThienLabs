@@ -63,6 +63,7 @@ export interface ProjectItemSummary {
   itemId: string;
   issueNumber: number;
   repo: string;
+  title?: string;
   status: ProjectStatus | null;
   iteration: string | null;
 }
@@ -337,10 +338,14 @@ export function listProjectItems(
       : null;
     const iteration = iterObj ? String(iterObj.title ?? '') : typeof rec.iteration === 'string' ? rec.iteration : null;
 
+    const rawTitle = rec.title ?? content.title;
+    const title = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : undefined;
+
     results.push({
       itemId: String(rec.id ?? ''),
       issueNumber,
       repo: String(content.repository ?? ''),
+      title,
       status,
       iteration: iteration || null,
     });

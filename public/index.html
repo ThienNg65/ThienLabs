@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="thienlabs-csrf" content="__THIENLABS_CSRF__">
+  <title>Ferry Scrum Control</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1 class="brand">Ferry Scrum Control</h1>
+      <span id="status-badge" class="badge badge-neutral">CONNECTING</span>
+      <span id="sprint-badge" class="badge badge-mono">Sprint: --</span>
+      <span id="wip-badge" class="badge badge-mono">WIP: 0/2</span>
+      <span id="docker-badge" class="badge badge-mono">Docker: Free</span>
+      <span id="countdown-label" class="meta-text">Next tick: --</span>
+    </div>
+    <div class="topbar-actions">
+      <label class="interval-label" for="interval-select">Interval</label>
+      <select id="interval-select" class="control-select">
+        <option value="30000">30s</option>
+        <option value="60000" selected>60s</option>
+        <option value="120000">120s</option>
+        <option value="300000">300s</option>
+      </select>
+      <button id="btn-toggle-pause" class="btn btn-secondary" type="button">Pause</button>
+      <button id="btn-run-tick" class="btn btn-primary" type="button">Run Tick</button>
+      <button id="btn-refresh-board" class="btn btn-secondary" type="button">Refresh Board</button>
+    </div>
+  </header>
+
+  <div id="error-banner" class="error-banner hidden"></div>
+
+  <main class="layout">
+    <section class="panel flow-panel">
+      <div class="panel-header">
+        <h2>Pipeline Flow &amp; Active Branches</h2>
+        <span id="board-updated" class="meta-text">Snapshot: --</span>
+      </div>
+      <div id="flow-graph" class="flow-graph"></div>
+      <div class="branch-lanes">
+        <div class="branch-lane">
+          <span class="branch-title">Rework Loops:</span>
+          <span class="branch-path">Plan Review -&gt; Planning</span>
+          <span class="branch-path">Code Review -&gt; In Progress</span>
+          <span class="branch-path">Ready to Test -&gt; In Progress</span>
+          <span class="branch-path">SHA Drift -&gt; Code Review</span>
+        </div>
+        <div id="blocked-lane" class="branch-lane branch-lane-blocked">
+          <span class="branch-title">Exception Branch:</span>
+          <span class="branch-path">Blocked [Team Sync / Needs Customer] -&gt; Backlog [Carryover]</span>
+          <span id="blocked-chips" class="chip-row"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="split-workspace">
+      <section class="panel inspector-panel">
+        <div class="panel-header">
+          <h2 id="inspector-title">Issue Debug Inspector</h2>
+          <div id="inspector-actions"></div>
+        </div>
+        <div id="issue-inspector" class="inspector-body">
+          <div class="empty-state">Select any issue chip above to inspect live lease, phase branches, worktrees, and debug logs.</div>
+        </div>
+      </section>
+
+      <section class="panel logs-panel">
+        <div class="panel-header">
+          <h2>Runtime Logs &amp; Diagnostics</h2>
+          <div class="tabs" role="tablist">
+            <button class="tab-btn active" data-tab="ticks" type="button">Controller Ticks</button>
+            <button class="tab-btn" data-tab="errors" type="button">Errors &amp; Gate Holds</button>
+            <button class="tab-btn" data-tab="queue" type="button">Queue &amp; Locks</button>
+          </div>
+        </div>
+        <div id="logs-body" class="logs-body"></div>
+      </section>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
